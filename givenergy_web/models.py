@@ -143,6 +143,7 @@ class InverterTelemetry:
     enable_rtc: bool = True
     low_soc_discharge_guard_enabled: bool = True
     low_soc_discharge_guard_active: bool = False
+    post_schedule_guard_state: str = "ARMED"
 
     @property
     def operating_mode_summary(self) -> str:

@@ -184,6 +184,8 @@ class AsyncPlantPoller:
         self._evc_last_logged_cap_pct: int | None = None
         self._low_soc_guard_active: bool = False
         self._low_soc_last_logged_active: bool | None = None
+        self._discharge_schedule_was_active: bool = False
+        self._discharge_window_ended_at: float | None = None
         self.snapshot.inverter.low_soc_discharge_guard_enabled = bool(self.config.low_soc_discharge_guard)
         self._sync_evc_config_to_snapshot()
         self.events: list[dict[str, str]] = []
@@ -383,8 +385,10 @@ class AsyncPlantPoller:
                     if not enabled:
                         self._low_soc_guard_active = False
                         self.snapshot.inverter.low_soc_discharge_guard_active = False
+                        self._discharge_schedule_was_active = False
+                        self._discharge_window_ended_at = None
                     self._save_config_safe()
-                    self.log_event("info", f"Battery Guard: Low-SoC Discharge Guard {'enabled' if enabled else 'disabled'}")
+                    self.log_event("info", f"Inverter Guard: {'enabled' if enabled else 'disabled'} (Low-SoC 0% cap + post-schedule Eco & AC Charge restore)")
                     continue
 
                 if cmd.target == "inverter":
@@ -1213,6 +1217,74 @@ class AsyncPlantPoller:
                     self.log_event("warning", f"Failed to restore inverter battery discharge limit: {exc}")
         else:
             inv.low_soc_discharge_guard_active = False
+
+        # 3. Post-Timed-Schedule Guard: restore Eco Mode & AC Charge ON after a discharge/export window ends
+        if inv_client is not None and inv_detected and inv.connected and self.config.low_soc_discharge_guard:
+            now_dt = datetime.now()
+            now_min = now_dt.hour * 60 + now_dt.minute
+            dis_slots = inv.discharge_slots or [
+                {"slot": 1, "start": inv.discharge_slot_1_start.strftime("%H:%M"), "end": inv.discharge_slot_1_end.strftime("%H:%M")},
+                {"slot": 2, "start": inv.discharge_slot_2_start.strftime("%H:%M"), "end": inv.discharge_slot_2_end.strftime("%H:%M")},
+            ]
+            active_slots = [
+                s for s in dis_slots
+                if s.get("start") and s.get("end")
+                and not (s["start"] == "00:00" and s["end"] == "00:00")
+                and s["start"] != s["end"]
+            ]
+            in_dis_window = any(self._is_in_time_window(now_min, s["start"], s["end"]) for s in active_slots)
+
+            if inv.enable_discharge and in_dis_window:
+                self._discharge_schedule_was_active = True
+                self._discharge_window_ended_at = None
+                inv.post_schedule_guard_state = "IN_WINDOW"
+            elif not in_dis_window:
+                just_ended_recent = False
+                if inv.enable_discharge and not self._discharge_schedule_was_active:
+                    for s in active_slots:
+                        try:
+                            eh, em = [int(x) for x in s["end"].split(":")[:2]]
+                            end_min = eh * 60 + em
+                            mins_since_end = (now_min - end_min) % 1440
+                            if 1 <= mins_since_end <= 60:
+                                just_ended_recent = True
+                                break
+                        except Exception:
+                            pass
+
+                if self._discharge_schedule_was_active or just_ended_recent:
+                    needs_reset = bool(inv.enable_discharge) or inv.battery_power_mode != 1 or (not inv.enable_charge)
+                    if not needs_reset:
+                        self._discharge_schedule_was_active = False
+                        self._discharge_window_ended_at = None
+                        inv.post_schedule_guard_state = "ARMED"
+                    else:
+                        inv.post_schedule_guard_state = "WAITING_RESET"
+                        if self._discharge_window_ended_at is None:
+                            self._discharge_window_ended_at = time.monotonic()
+                        elif time.monotonic() - self._discharge_window_ended_at >= 60.0:
+                            try:
+                                reqs = commands.set_mode_dynamic() + commands.set_enable_charge(True)
+                                await inv_client.one_shot_command(reqs, timeout=2.5, retries=2)
+                                inv.battery_power_mode = 1
+                                inv.enable_discharge = False
+                                inv.enable_charge = True
+                                self._discharge_schedule_was_active = False
+                                self._discharge_window_ended_at = None
+                                inv.post_schedule_guard_state = "ARMED"
+                                self.log_event(
+                                    "warning",
+                                    "Inverter Guard: Timed discharge/export window ended — restored Eco Mode & AC Charge ON",
+                                )
+                            except Exception as exc:
+                                self.log_event("warning", f"Inverter Guard: Failed to restore Eco Mode & AC Charge ON: {exc}")
+                else:
+                    self._discharge_window_ended_at = None
+                    inv.post_schedule_guard_state = "ARMED"
+        else:
+            self._discharge_schedule_was_active = False
+            self._discharge_window_ended_at = None
+            inv.post_schedule_guard_state = "DISABLED" if not self.config.low_soc_discharge_guard else "ARMED"
 
     def _execute_evc_command(self, cmd: WebControlCommand) -> bool:
         p = cmd.params

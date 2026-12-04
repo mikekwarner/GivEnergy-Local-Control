@@ -1668,13 +1668,23 @@
                 <input type="number" id="inv-tab-pwr-reserve" min="4" max="100" value="4" style="width:72px;" />
                 <button class="btn" onclick="sendControl('inverter','set_battery_power_reserve',{soc:parseInt(document.getElementById('inv-tab-pwr-reserve').value)},'Set Discharge Power Reserve to '+document.getElementById('inv-tab-pwr-reserve').value+'%')">Apply</button>
               </div>
-              <div class="ctrl-label" style="margin-top:8px;">
-                <span>Low-SoC Discharge Guard (Auto 0% Cap at ≤ Reserve)</span>
+              <div class="ctrl-label" style="margin-top:10px;">
+                <span>🛡️ Inverter Guard</span>
                 <span id="inv-tab-guard-lbl" style="font-family:var(--font-mono); font-size:11px; color:#34D399;">ARMED</span>
               </div>
+              <div style="background:rgba(15,23,42,0.55); border:1px solid var(--border); border-radius:8px; padding:7px 10px; margin-bottom:8px; font-size:11.5px; display:flex; flex-direction:column; gap:4px;">
+                <div style="display:flex; justify-content:space-between; gap:8px;">
+                  <span style="color:var(--text-muted);">Low-SoC Protection:</span>
+                  <span id="inv-tab-guard-soc-lbl" style="font-family:var(--font-mono); color:#34D399;">0% cap at ≤4%</span>
+                </div>
+                <div style="display:flex; justify-content:space-between; gap:8px;">
+                  <span style="color:var(--text-muted);">Post-Schedule Restore:</span>
+                  <span id="inv-tab-guard-sched-lbl" style="font-family:var(--font-mono); color:#34D399;">Eco + AC Chg ON</span>
+                </div>
+              </div>
               <div class="btn-row">
-                <button id="inv-tab-guard-on" class="btn" onclick="sendControl('inverter','set_low_soc_discharge_guard',{enabled:true},'Enable Low-SoC Discharge Guard')">Guard ON</button>
-                <button id="inv-tab-guard-off" class="btn" onclick="sendControl('inverter','set_low_soc_discharge_guard',{enabled:false},'Disable Low-SoC Discharge Guard')">Guard OFF</button>
+                <button id="inv-tab-guard-on" class="btn" title="Enable Inverter Guard: 0% cap at <= Reserve + auto-restore Eco Mode & AC Charge ON after timed discharge/export" onclick="sendControl('inverter','set_low_soc_discharge_guard',{enabled:true},'Enable Inverter Guard')">Guard ON</button>
+                <button id="inv-tab-guard-off" class="btn" title="Disable Inverter Guard" onclick="sendControl('inverter','set_low_soc_discharge_guard',{enabled:false},'Disable Inverter Guard')">Guard OFF</button>
               </div>
             </div>
 
@@ -2393,13 +2403,23 @@
             <input type="number" id="inp-reserve-soc" min="4" max="100" value="4" style="width:68px;" />
             <button class="btn primary" onclick="sendControl('inverter','set_battery_soc_reserve',{soc:parseInt(document.getElementById('inp-reserve-soc').value)},'Set Reserve SoC to '+document.getElementById('inp-reserve-soc').value+'%')">Apply</button>
           </div>
-          <div class="ctrl-label" style="margin-top:8px;">
-            <span>Low-SoC Discharge Guard</span>
+          <div class="ctrl-label" style="margin-top:10px;">
+            <span>🛡️ Inverter Guard</span>
             <span id="ctrl-inv-guard-lbl" style="font-family:var(--font-mono); font-size:11px; color:#34D399;">ARMED</span>
           </div>
+          <div style="background:rgba(15,23,42,0.55); border:1px solid var(--border); border-radius:8px; padding:7px 10px; margin-bottom:8px; font-size:11px; display:flex; flex-direction:column; gap:3px;">
+            <div style="display:flex; justify-content:space-between; gap:6px;">
+              <span style="color:var(--text-muted);">Low-SoC Cap:</span>
+              <span id="ctrl-inv-guard-soc-lbl" style="font-family:var(--font-mono); color:#34D399;">0% at ≤4%</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; gap:6px;">
+              <span style="color:var(--text-muted);">After Discharge:</span>
+              <span id="ctrl-inv-guard-sched-lbl" style="font-family:var(--font-mono); color:#34D399;">Eco + AC Chg ON</span>
+            </div>
+          </div>
           <div class="btn-row">
-            <button id="btn-inv-guard-on" class="btn" onclick="sendControl('inverter','set_low_soc_discharge_guard',{enabled:true},'Enable Low-SoC Discharge Guard')">Guard ON</button>
-            <button id="btn-inv-guard-off" class="btn" onclick="sendControl('inverter','set_low_soc_discharge_guard',{enabled:false},'Disable Low-SoC Discharge Guard')">Guard OFF</button>
+            <button id="btn-inv-guard-on" class="btn" title="Enable Inverter Guard: 0% cap at <= Reserve + auto-restore Eco Mode & AC Charge ON after timed discharge/export" onclick="sendControl('inverter','set_low_soc_discharge_guard',{enabled:true},'Enable Inverter Guard')">Guard ON</button>
+            <button id="btn-inv-guard-off" class="btn" title="Disable Inverter Guard" onclick="sendControl('inverter','set_low_soc_discharge_guard',{enabled:false},'Disable Inverter Guard')">Guard OFF</button>
           </div>
         </div>
 
@@ -2891,12 +2911,27 @@
 
       const guardEnabled = inv.low_soc_discharge_guard_enabled !== false;
       const guardActive = !!inv.low_soc_discharge_guard_active;
+      const schedGuardState = inv.post_schedule_guard_state || (guardEnabled ? 'ARMED' : 'DISABLED');
       const resPct = inv.battery_soc_reserve ?? 4;
-      const guardText = !guardEnabled ? 'DISABLED' : (guardActive ? `GUARDING (0% @ ≤${resPct}%)` : `ARMED (≤${resPct}%)`);
-      const guardColor = !guardEnabled ? 'var(--text-muted)' : (guardActive ? '#FBBF24' : '#34D399');
+      const guardAnyActive = guardActive || schedGuardState === 'IN_WINDOW' || schedGuardState === 'WAITING_RESET';
+      const guardText = !guardEnabled ? 'DISABLED' : (guardActive ? 'LOW-SOC ACTIVE' : (schedGuardState === 'WAITING_RESET' ? 'RESTORING ECO…' : (schedGuardState === 'IN_WINDOW' ? 'WATCHING SLOT' : 'ARMED')));
+      const guardColor = !guardEnabled ? 'var(--text-muted)' : (guardAnyActive ? '#FBBF24' : '#34D399');
+      const socGuardText = !guardEnabled ? 'OFF' : (guardActive ? `ACTIVE (0% @ ≤${resPct}%)` : `0% cap at ≤${resPct}%`);
+      const socGuardColor = !guardEnabled ? 'var(--text-muted)' : (guardActive ? '#FBBF24' : '#34D399');
+      const schedGuardText = !guardEnabled ? 'OFF' : (schedGuardState === 'IN_WINDOW' ? 'In slot (watching)' : (schedGuardState === 'WAITING_RESET' ? 'Resetting in ≤60s…' : 'Eco + AC Chg ON'));
+      const schedGuardColor = !guardEnabled ? 'var(--text-muted)' : ((schedGuardState === 'IN_WINDOW' || schedGuardState === 'WAITING_RESET') ? '#FBBF24' : '#34D399');
+
       ['ctrl-inv-guard-lbl', 'inv-tab-guard-lbl'].forEach(id => {
         const el = document.getElementById(id);
         if (el) { el.textContent = guardText; el.style.color = guardColor; }
+      });
+      ['ctrl-inv-guard-soc-lbl', 'inv-tab-guard-soc-lbl'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) { el.textContent = socGuardText; el.style.color = socGuardColor; }
+      });
+      ['ctrl-inv-guard-sched-lbl', 'inv-tab-guard-sched-lbl'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) { el.textContent = schedGuardText; el.style.color = schedGuardColor; }
       });
       [
         ['btn-inv-guard-on', 'btn-inv-guard-off'],
@@ -2905,7 +2940,7 @@
         const gOn = document.getElementById(onId);
         const gOff = document.getElementById(offId);
         if (gOn && gOff) {
-          gOn.className = 'btn' + (guardEnabled ? (guardActive ? ' amber' : ' success') : '');
+          gOn.className = 'btn' + (guardEnabled ? (guardAnyActive ? ' amber' : ' success') : '');
           gOff.className = 'btn' + (!guardEnabled ? ' danger' : '');
           gOn.disabled = guardEnabled;
           gOff.disabled = !guardEnabled;

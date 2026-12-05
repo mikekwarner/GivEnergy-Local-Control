@@ -1422,6 +1422,19 @@
                   </div>
                   <div id="exp-windows-list" style="display:flex; flex-direction:column; gap:6px;"></div>
                 </div>
+                <div style="margin-top:8px; padding:8px 10px; background:rgba(16,185,129,0.06); border:1px solid rgba(16,185,129,0.25); border-radius:8px;">
+                  <label style="font-size:12px; font-weight:600; color:#34D399; display:flex; align-items:center; gap:6px; cursor:pointer; margin-bottom:6px;" title="Applies this rate automatically whenever your battery discharges directly to grid export (e.g. Axle / VPP events)">
+                    <input type="checkbox" id="exp-sec-enabled" onchange="document.getElementById('exp-sec-fields').style.display=this.checked?'flex':'none';" />
+                    Secondary VPP Export Tariff (e.g. Axle)
+                  </label>
+                  <div id="exp-sec-fields" style="display:none; flex-wrap:wrap; gap:8px; align-items:center;">
+                    <input type="text" id="exp-sec-label" value="Axle VPP Export" placeholder="Provider label" style="flex:1; min-width:130px; background:#090D16; color:var(--text-main); border:1px solid var(--border-bright); border-radius:6px; padding:4px 8px; font-size:12px;" />
+                    <label style="font-size:12px; color:var(--text-muted); display:flex; align-items:center; gap:4px;">
+                      Rate (p/kWh):
+                      <input type="number" step="0.01" id="exp-sec-rate" value="100.00" style="width:82px;" />
+                    </label>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -3718,6 +3731,20 @@
     // =========================================================================
     // Multi-Series Line Chart Renderer (Shared by Live & Historic Tabs)
     // =========================================================================
+    function _formatTooltipDateTime(pt) {
+      const d = (pt && pt.epoch)
+        ? new Date(Number(pt.epoch) * 1000)
+        : (pt && pt.ts ? new Date(String(pt.ts).replace(' ', 'T')) : null);
+      if (!d || isNaN(d.getTime())) return (pt && pt.ts) ? String(pt.ts) : '—';
+      return d.toLocaleString(undefined, {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    }
+
     function renderMultiLineChart(canvasId, tooltipId, rows, seriesDefs, rightAxisDef, options) {
       const canvas = document.getElementById(canvasId);
       if (!canvas) return;
@@ -3868,7 +3895,7 @@
         const ratio = (mx - pad.l) / cw;
         const idx = Math.min(rows.length - 1, Math.max(0, Math.round(ratio * (rows.length - 1))));
         const pt = rows[idx];
-        let html = `<div style="font-weight:700; margin-bottom:4px; color:#93C5FD;">${pt.ts}</div>`;
+        let html = `<div style="font-weight:700; margin-bottom:4px; color:#93C5FD;">${_formatTooltipDateTime(pt)}</div>`;
         for (const s of seriesDefs) {
           html += `<div style="display:flex; justify-content:space-between; gap:12px;">
             <span style="color:${s.color};">● ${s.label}:</span>
@@ -5599,6 +5626,15 @@
       document.getElementById('cfg-cap-rate').value = Number(cfg.price_cap_rate_p ?? 24.50).toFixed(2);
       document.getElementById('cfg-cap-sc').value = Number(cfg.price_cap_standing_charge_p ?? 60.0).toFixed(2);
       document.getElementById('cfg-cap-auto').checked = cfg.price_cap_auto_sync !== false;
+      const secExpEnabled = !!cfg.secondary_export_enabled;
+      const secExpChk = document.getElementById('exp-sec-enabled');
+      if (secExpChk) secExpChk.checked = secExpEnabled;
+      const secExpFields = document.getElementById('exp-sec-fields');
+      if (secExpFields) secExpFields.style.display = secExpEnabled ? 'flex' : 'none';
+      const secExpLbl = document.getElementById('exp-sec-label');
+      if (secExpLbl) secExpLbl.value = cfg.secondary_export_label || 'Axle VPP Export';
+      const secExpRate = document.getElementById('exp-sec-rate');
+      if (secExpRate) secExpRate.value = Number(cfg.secondary_export_rate_p ?? 100.0).toFixed(2);
       const capSrc = cfg.price_cap_source || 'Ofgem Price Cap (Default)';
       const capTs = cfg.price_cap_updated_at ? ` • Updated ${cfg.price_cap_updated_at}` : '';
       document.getElementById('cfg-cap-status').textContent = `${capSrc}${capTs}`;
@@ -5669,6 +5705,7 @@
             <div style="color:var(--text-muted); line-height:1.5;">
               <div><span style="color:#F87171;">⬇ Import:</span> ${_escapeHtml(_formatTariffSideSummary(cfg.import_tariff, sub))}</div>
               <div><span style="color:#34D399;">⬆ Export:</span> ${_escapeHtml(_formatTariffSideSummary(cfg.export_tariff, sub))}</div>
+              ${cfg.secondary_export_enabled ? `<div><span style="color:#34D399;">⚡ VPP Export:</span> ${_escapeHtml(cfg.secondary_export_label || 'Axle VPP Export')} (${Number(cfg.secondary_export_rate_p ?? 100).toFixed(2)}${sub}/kWh)</div>` : ''}
               <div>Standing Charge: ${Number(cfg.standing_charge_p ?? 60).toFixed(2)}${sub}/day</div>
             </div>
           </div>
@@ -5709,6 +5746,7 @@
             <div style="color:var(--text-muted); line-height:1.5;">
               <div><span style="color:#F87171;">⬇ Import:</span> ${_escapeHtml(_formatTariffSideSummary(entry.import_tariff, sub))}</div>
               <div><span style="color:#34D399;">⬆ Export:</span> ${_escapeHtml(_formatTariffSideSummary(entry.export_tariff, sub))}</div>
+              ${(entry.secondary_export_enabled ?? (entry.id === activeId && cfg.secondary_export_enabled)) ? `<div><span style="color:#34D399;">⚡ VPP Export:</span> ${_escapeHtml(entry.secondary_export_label || cfg.secondary_export_label || 'Axle VPP Export')} (${Number(entry.secondary_export_rate_p ?? cfg.secondary_export_rate_p ?? 100).toFixed(2)}${sub}/kWh)</div>` : ''}
               <div>Standing Charge: ${Number(entry.standing_charge_p ?? 0).toFixed(2)}${sub}/day</div>
             </div>
           </div>
@@ -5780,6 +5818,9 @@
         price_cap_rate_p: parseFloat(document.getElementById('cfg-cap-rate').value || '24.50') || 24.50,
         price_cap_standing_charge_p: parseFloat(document.getElementById('cfg-cap-sc').value || '60.00') || 60.00,
         price_cap_auto_sync: !!document.getElementById('cfg-cap-auto').checked,
+        secondary_export_enabled: !!document.getElementById('exp-sec-enabled')?.checked,
+        secondary_export_label: (document.getElementById('exp-sec-label')?.value || 'Axle VPP Export').trim(),
+        secondary_export_rate_p: parseFloat(document.getElementById('exp-sec-rate')?.value || '100.0') || 100.0,
       };
     }
 
@@ -5856,6 +5897,7 @@
         sumEl.innerHTML = `
           <div><span style="color:#F87171;">⬇ Import:</span> ${_escapeHtml(_formatTariffSideSummary(payload.import_tariff, sub))}</div>
           <div><span style="color:#34D399;">⬆ Export:</span> ${_escapeHtml(_formatTariffSideSummary(payload.export_tariff, sub))}</div>
+          ${payload.secondary_export_enabled ? `<div><span style="color:#34D399;">⚡ VPP Export:</span> ${_escapeHtml(payload.secondary_export_label)} (${Number(payload.secondary_export_rate_p || 0).toFixed(2)}${sub}/kWh)</div>` : ''}
           <div><span style="color:var(--text-muted);">Standing Charge:</span> ${Number(payload.standing_charge_p || 0).toFixed(2)}${sub}/day</div>
         `;
       }
@@ -6103,7 +6145,9 @@
       const houseSumEl = document.getElementById('cost-sum-house');
       if (houseSumEl) houseSumEl.textContent = `${sym}${Number(tot.house_cost_gbp ?? tot.import_cost_gbp ?? 0).toFixed(2)}`;
       document.getElementById('cost-sum-sc').textContent = `${sym}${Number(tot.standing_charge_gbp || 0).toFixed(2)}`;
-      document.getElementById('cost-sum-net').textContent = fmtMoney(netVal);
+      const netSumEl = document.getElementById('cost-sum-net');
+      netSumEl.textContent = fmtMoney(netVal);
+      netSumEl.style.color = netVal < 0 ? '#34D399' : '';
       document.getElementById('cost-sum-avg').textContent = `${fmtMoney(avgVal)}/d`;
       document.getElementById('cost-sum-sav').textContent = `${sym}${Number(tot.savings_gbp || 0).toFixed(2)}`;
       const capEl = document.getElementById('cost-sum-cap');
@@ -6150,7 +6194,7 @@
               <td style="color:#38BDF8;">${sym}${evCost.toFixed(2)}</td>
               <td style="color:#FCA5A5;">${sym}${houseCost.toFixed(2)}</td>
               <td style="color:#FBBF24;">${sym}${Number(d.savings_gbp).toFixed(2)}</td>
-              <td style="font-weight:600;">${fmtMoney(rNet)}</td>
+              <td style="font-weight:600;${rNet < 0 ? ' color:#34D399;' : ''}">${fmtMoney(rNet)}</td>
               <td style="font-weight:600;">${fmtMoney(rCum)}</td>
             </tr>
           `;
@@ -6168,7 +6212,7 @@
               <td style="color:#38BDF8;">${sym}${Number(tot.ev_cost_gbp || 0).toFixed(2)}</td>
               <td style="color:#FCA5A5;">${sym}${Number(tot.house_cost_gbp ?? tot.import_cost_gbp ?? 0).toFixed(2)}</td>
               <td style="color:#FBBF24;">${sym}${Number(tot.savings_gbp || 0).toFixed(2)}</td>
-              <td>${fmtMoney(netVal)}</td>
+              <td style="${netVal < 0 ? 'color:#34D399;' : ''}">${fmtMoney(netVal)}</td>
               <td>${fmtMoney(cum)}</td>
             </tr>
           `;
@@ -6218,7 +6262,11 @@
         const cr = s.current_rates || {};
         document.getElementById('cost-today-imp-plan').textContent = cr.import_description || cr.import_label || '—';
         document.getElementById('cost-today-exp').textContent = `${sym}${Number(td.export_income_gbp || 0).toFixed(2)}`;
-        document.getElementById('cost-today-exp-kwh').textContent = `${Number(td.export_kwh || 0).toFixed(2)} kWh exported`;
+        const vppInc = Number(td.vpp_export_income_gbp || 0);
+        const vppKwh = Number(td.vpp_export_kwh || 0);
+        document.getElementById('cost-today-exp-kwh').textContent = vppInc > 0
+          ? `${Number(td.export_kwh || 0).toFixed(2)} kWh (${vppKwh.toFixed(2)} kWh VPP: ${sym}${vppInc.toFixed(2)})`
+          : `${Number(td.export_kwh || 0).toFixed(2)} kWh exported`;
         document.getElementById('cost-today-exp-plan').textContent = cr.export_description || cr.export_label || '—';
         document.getElementById('cost-today-sav').textContent = `${sym}${Number(td.savings_gbp || 0).toFixed(2)}`;
 

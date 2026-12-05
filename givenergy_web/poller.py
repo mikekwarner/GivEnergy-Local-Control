@@ -186,6 +186,7 @@ class AsyncPlantPoller:
         self._low_soc_last_logged_active: bool | None = None
         self._discharge_schedule_was_active: bool = False
         self._discharge_window_ended_at: float | None = None
+        self._prev_inv_ctrl_state: dict[str, Any] | None = None
         self.snapshot.inverter.low_soc_discharge_guard_enabled = bool(self.config.low_soc_discharge_guard)
         self._sync_evc_config_to_snapshot()
         self.events: list[dict[str, str]] = []
@@ -728,6 +729,47 @@ class AsyncPlantPoller:
         t_inv.battery_discharge_limit_ac = int(raw_dis_ac if raw_dis_ac is not None else 100)
         t_inv.enable_rtc = bool(getattr(inv, "enable_rtc", True))
 
+        # Audit log for external/remote inverter control changes (e.g. Axle Energy)
+        active_dis = [
+            f"S{s['slot']}:{s['start']}-{s['end']}"
+            for s in t_inv.discharge_slots
+            if s.get("start") and s.get("end") and not (s["start"] == "00:00" and s["end"] == "00:00") and s["start"] != s["end"]
+        ]
+        active_chg = [
+            f"S{s['slot']}:{s['start']}-{s['end']}"
+            for s in t_inv.charge_slots
+            if s.get("start") and s.get("end") and not (s["start"] == "00:00" and s["end"] == "00:00") and s["start"] != s["end"]
+        ]
+        cur_ctrl = {
+            "mode": t_inv.operating_mode_summary,
+            "enable_charge": t_inv.enable_charge,
+            "enable_discharge": t_inv.enable_discharge,
+            "soc_reserve": t_inv.battery_soc_reserve,
+            "dis_limit": t_inv.battery_discharge_limit,
+            "dis_slots": active_dis,
+            "chg_slots": active_chg,
+        }
+        if self._prev_inv_ctrl_state is not None and cur_ctrl != self._prev_inv_ctrl_state:
+            diffs = []
+            prev = self._prev_inv_ctrl_state
+            if cur_ctrl["mode"] != prev["mode"]:
+                diffs.append(f"Mode: {prev['mode']} -> {cur_ctrl['mode']}")
+            if cur_ctrl["enable_charge"] != prev["enable_charge"]:
+                diffs.append(f"AC Chg: {'ON' if prev['enable_charge'] else 'OFF'} -> {'ON' if cur_ctrl['enable_charge'] else 'OFF'}")
+            if cur_ctrl["enable_discharge"] != prev["enable_discharge"]:
+                diffs.append(f"Dischg: {'ON' if prev['enable_discharge'] else 'OFF'} -> {'ON' if cur_ctrl['enable_discharge'] else 'OFF'}")
+            if cur_ctrl["soc_reserve"] != prev["soc_reserve"]:
+                diffs.append(f"Reserve: {prev['soc_reserve']}% -> {cur_ctrl['soc_reserve']}%")
+            if cur_ctrl["dis_limit"] != prev["dis_limit"]:
+                diffs.append(f"DisLimit: {prev['dis_limit']}% -> {cur_ctrl['dis_limit']}%")
+            if cur_ctrl["dis_slots"] != prev["dis_slots"]:
+                diffs.append(f"DisSlots: {prev['dis_slots'] or 'none'} -> {cur_ctrl['dis_slots'] or 'none'}")
+            if cur_ctrl["chg_slots"] != prev["chg_slots"]:
+                diffs.append(f"ChgSlots: {prev['chg_slots'] or 'none'} -> {cur_ctrl['chg_slots'] or 'none'}")
+            if diffs:
+                self.log_event("info", "Inverter State Changed: " + " | ".join(diffs))
+        self._prev_inv_ctrl_state = cur_ctrl
+
         bats_out: list[BatteryTelemetry] = []
         if plant.batteries:
             for bat in plant.batteries:
@@ -1235,6 +1277,11 @@ class AsyncPlantPoller:
             in_dis_window = any(self._is_in_time_window(now_min, s["start"], s["end"]) for s in active_slots)
 
             if inv.enable_discharge and in_dis_window:
+                if not self._discharge_schedule_was_active:
+                    self.log_event(
+                        "info",
+                        f"Inverter Guard: Active timed discharge/export window detected ({', '.join(s['start'] + '-' + s['end'] for s in active_slots)})",
+                    )
                 self._discharge_schedule_was_active = True
                 self._discharge_window_ended_at = None
                 inv.post_schedule_guard_state = "IN_WINDOW"
@@ -1262,6 +1309,10 @@ class AsyncPlantPoller:
                         inv.post_schedule_guard_state = "WAITING_RESET"
                         if self._discharge_window_ended_at is None:
                             self._discharge_window_ended_at = time.monotonic()
+                            self.log_event(
+                                "info",
+                                "Inverter Guard: Timed discharge/export window ended — waiting 60s for remote reset before restoring Eco Mode & AC Charge ON",
+                            )
                         elif time.monotonic() - self._discharge_window_ended_at >= 60.0:
                             try:
                                 reqs = commands.set_mode_dynamic() + commands.set_enable_charge(True)

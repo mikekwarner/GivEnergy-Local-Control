@@ -60,6 +60,9 @@ class TariffConfigRequest(BaseModel):
     price_cap_standing_charge_p: float | None = None
     price_cap_auto_sync: bool | None = None
     effective_from: str | None = None
+    secondary_export_enabled: bool | None = None
+    secondary_export_label: str | None = None
+    secondary_export_rate_p: float | None = None
 
 
 class TariffCheckRequest(TariffConfigRequest):
@@ -179,6 +182,9 @@ async def api_check_tariff(req: TariffCheckRequest, request: Request):
         export_tariff=exp_side,
         price_cap_rate_p=float(req.price_cap_rate_p) if req.price_cap_rate_p is not None else ctx.tariff_config.price_cap_rate_p,
         price_cap_standing_charge_p=float(req.price_cap_standing_charge_p) if req.price_cap_standing_charge_p is not None else ctx.tariff_config.price_cap_standing_charge_p,
+        secondary_export_enabled=bool(req.secondary_export_enabled) if req.secondary_export_enabled is not None else ctx.tariff_config.secondary_export_enabled,
+        secondary_export_label=(req.secondary_export_label.strip() if req.secondary_export_label is not None else ctx.tariff_config.secondary_export_label) or "Axle VPP Export",
+        secondary_export_rate_p=float(req.secondary_export_rate_p) if req.secondary_export_rate_p is not None else ctx.tariff_config.secondary_export_rate_p,
     )
 
     def _run_check() -> dict[str, Any]:
@@ -239,6 +245,12 @@ async def api_save_tariff_config(req: TariffConfigRequest, request: Request):
         if req.price_cap_auto_sync is False:
             tc.price_cap_source = "Manual Override"
             tc.price_cap_updated_at = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+    if req.secondary_export_enabled is not None:
+        tc.secondary_export_enabled = bool(req.secondary_export_enabled)
+    if req.secondary_export_label is not None:
+        tc.secondary_export_label = req.secondary_export_label.strip() or "Axle VPP Export"
+    if req.secondary_export_rate_p is not None:
+        tc.secondary_export_rate_p = float(req.secondary_export_rate_p)
 
     upsert_tariff_history_entry(
         tc,
@@ -246,6 +258,9 @@ async def api_save_tariff_config(req: TariffConfigRequest, request: Request):
         standing_charge_p=float(req.standing_charge_p),
         import_tariff=imp_side,
         export_tariff=exp_side,
+        secondary_export_enabled=tc.secondary_export_enabled,
+        secondary_export_label=tc.secondary_export_label,
+        secondary_export_rate_p=tc.secondary_export_rate_p,
     )
     save_tariff_config(ctx.paths.tariff_config_path, tc)
     sync_info: dict[str, Any] = {}

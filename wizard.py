@@ -1997,6 +1997,13 @@ class TariffSetupPage(QWizardPage):
         self.inp_exp_desc.setFixedHeight(row_h)
         self.inp_exp_desc.setPlaceholderText("Optional description (shown on dashboard)")
 
+        self.chk_sec_exp = QCheckBox("Enable Secondary Export / VPP Tariff (e.g. Axle)")
+        self.inp_sec_exp_label = QLineEdit("Axle VPP Export")
+        self.inp_sec_exp_label.setFixedHeight(row_h)
+        self.inp_sec_exp_rate = QLineEdit("100.00")
+        self.inp_sec_exp_rate.setFixedHeight(row_h)
+        self.chk_sec_exp.toggled.connect(self._on_sec_exp_toggled)
+
         el.addWidget(QLabel("Source:"), 0, 0)
         el.addWidget(self.cmb_exp_mode, 0, 1)
         el.addWidget(self.lbl_exp_plan, 1, 0)
@@ -2005,6 +2012,13 @@ class TariffSetupPage(QWizardPage):
         el.addWidget(self.inp_exp_rate, 2, 1)
         el.addWidget(QLabel("Description:"), 3, 0)
         el.addWidget(self.inp_exp_desc, 3, 1)
+        el.addWidget(self.chk_sec_exp, 4, 0, 1, 2)
+        self.lbl_sec_exp_label = QLabel("VPP Provider Label:")
+        self.lbl_sec_exp_rate = QLabel("VPP Export Rate (p/kWh):")
+        el.addWidget(self.lbl_sec_exp_label, 5, 0)
+        el.addWidget(self.inp_sec_exp_label, 5, 1)
+        el.addWidget(self.lbl_sec_exp_rate, 6, 0)
+        el.addWidget(self.inp_sec_exp_rate, 6, 1)
         cl.addWidget(grp_exp)
         cl.addStretch()
 
@@ -2016,6 +2030,7 @@ class TariffSetupPage(QWizardPage):
 
         self._on_mode_change("imp")
         self._on_mode_change("exp")
+        self._on_sec_exp_toggled(False)
         self._on_toggle_enable(False)
         self._load_saved_tariff_setup()
 
@@ -2065,6 +2080,11 @@ class TariffSetupPage(QWizardPage):
             self.inp_imp_start.setText(str(saved["imp_start"]))
         if "imp_end" in saved:
             self.inp_imp_end.setText(str(saved["imp_end"]))
+        self.chk_sec_exp.setChecked(bool(saved.get("sec_exp_enabled", False)))
+        if "sec_exp_label" in saved:
+            self.inp_sec_exp_label.setText(str(saved["sec_exp_label"]))
+        if "sec_exp_rate" in saved:
+            self.inp_sec_exp_rate.setText(str(saved["sec_exp_rate"]))
         self.chk_enable.setChecked(bool(saved.get("enabled", False)))
 
     def validatePage(self) -> bool:
@@ -2092,10 +2112,19 @@ class TariffSetupPage(QWizardPage):
                     "exp_plan_key": _plan_key(self.cmb_exp_plan),
                     "exp_rate": self.inp_exp_rate.text().strip(),
                     "exp_desc": self.inp_exp_desc.text().strip(),
+                    "sec_exp_enabled": self.chk_sec_exp.isChecked(),
+                    "sec_exp_label": self.inp_sec_exp_label.text().strip(),
+                    "sec_exp_rate": self.inp_sec_exp_rate.text().strip(),
                 }
             }
         )
         return super().validatePage()
+
+    def _on_sec_exp_toggled(self, checked: bool) -> None:
+        self.lbl_sec_exp_label.setVisible(checked)
+        self.inp_sec_exp_label.setVisible(checked)
+        self.lbl_sec_exp_rate.setVisible(checked)
+        self.inp_sec_exp_rate.setVisible(checked)
 
     def _on_toggle_enable(self, checked: bool) -> None:
         self.container.setEnabled(checked)
@@ -2357,6 +2386,11 @@ class TariffSetupPage(QWizardPage):
                 "windows": [],
             }
 
+        try:
+            sec_exp_rate = float(self.inp_sec_exp_rate.text().strip() or "100.0")
+        except ValueError:
+            sec_exp_rate = 100.0
+
         return {
             "currency_symbol": cur,
             "sub_unit_symbol": sub,
@@ -2365,6 +2399,9 @@ class TariffSetupPage(QWizardPage):
             "standing_charge_p": standing,
             "import_tariff": _side("imp"),
             "export_tariff": _side("exp"),
+            "secondary_export_enabled": self.chk_sec_exp.isChecked(),
+            "secondary_export_label": self.inp_sec_exp_label.text().strip() or "Axle VPP Export",
+            "secondary_export_rate_p": sec_exp_rate,
             "last_octopus_sync": "",
         }
 

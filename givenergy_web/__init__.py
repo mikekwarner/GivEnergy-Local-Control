@@ -1,3 +1,3 @@
 """GivEnergy Local Control & Historic Telemetry Web Service for Raspberry Pi."""
 
-__version__ = "2.2.2"
+__version__ = "2.3.0"

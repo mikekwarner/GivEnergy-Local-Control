@@ -221,6 +221,9 @@ class TariffHistoryEntry:
     import_tariff: TariffSideConfig
     export_tariff: TariffSideConfig
     created_at: str = ""
+    secondary_export_enabled: bool = False
+    secondary_export_label: str = "Axle VPP Export"
+    secondary_export_rate_p: float = 100.0
 
 
 @dataclass
@@ -257,6 +260,9 @@ class TariffConfig:
     comparison_tariffs: list[dict[str, Any]] = field(default_factory=list)
     hidden_comparison_presets: list[str] = field(default_factory=list)
     tariff_history: list[TariffHistoryEntry] = field(default_factory=list)
+    secondary_export_enabled: bool = False
+    secondary_export_label: str = "Axle VPP Export"
+    secondary_export_rate_p: float = 100.0
 
 
 def _side_from_dict(raw: dict[str, Any] | None, fallback: TariffSideConfig) -> TariffSideConfig:
@@ -310,6 +316,9 @@ def _history_entry_from_dict(raw: dict[str, Any] | None) -> TariffHistoryEntry |
             ),
         ),
         created_at=str(raw.get("created_at", "")),
+        secondary_export_enabled=bool(raw.get("secondary_export_enabled", False)),
+        secondary_export_label=str(raw.get("secondary_export_label", "Axle VPP Export") or "Axle VPP Export"),
+        secondary_export_rate_p=float(raw.get("secondary_export_rate_p", 100.0)),
     )
 
 
@@ -331,14 +340,42 @@ def get_effective_tariff_for_date(
     return selected.import_tariff, selected.export_tariff, float(selected.standing_charge_p)
 
 
+def get_effective_secondary_export_for_date(
+    cfg: TariffConfig,
+    date_str: str | None = None,
+) -> tuple[bool, float]:
+    """Return (secondary_export_enabled, secondary_export_rate_p) effective on date_str."""
+    if not cfg.tariff_history:
+        return bool(cfg.secondary_export_enabled), float(cfg.secondary_export_rate_p or 0.0)
+    target = (date_str or datetime.now().strftime("%Y-%m-%d"))[:10]
+    ordered = sorted(cfg.tariff_history, key=lambda e: e.effective_from)
+    selected = ordered[0]
+    for entry in ordered:
+        if entry.effective_from <= target:
+            selected = entry
+        else:
+            break
+    return bool(selected.secondary_export_enabled), float(selected.secondary_export_rate_p or 0.0)
+
+
 def sync_active_tariff_from_history(cfg: TariffConfig, today_str: str | None = None) -> None:
     """Update cfg's top-level import/export/standing_charge fields to match today's effective tariff."""
     if not cfg.tariff_history:
         return
-    imp, exp, sc_p = get_effective_tariff_for_date(cfg, today_str)
-    cfg.import_tariff = imp
-    cfg.export_tariff = exp
-    cfg.standing_charge_p = float(sc_p)
+    target = (today_str or datetime.now().strftime("%Y-%m-%d"))[:10]
+    ordered = sorted(cfg.tariff_history, key=lambda e: e.effective_from)
+    selected = ordered[0]
+    for entry in ordered:
+        if entry.effective_from <= target:
+            selected = entry
+        else:
+            break
+    cfg.import_tariff = selected.import_tariff
+    cfg.export_tariff = selected.export_tariff
+    cfg.standing_charge_p = float(selected.standing_charge_p)
+    cfg.secondary_export_enabled = bool(selected.secondary_export_enabled)
+    cfg.secondary_export_label = selected.secondary_export_label
+    cfg.secondary_export_rate_p = float(selected.secondary_export_rate_p)
 
 
 def upsert_tariff_history_entry(
@@ -348,6 +385,9 @@ def upsert_tariff_history_entry(
     import_tariff: TariffSideConfig,
     export_tariff: TariffSideConfig,
     baseline_date: str = "1970-01-01",
+    secondary_export_enabled: bool | None = None,
+    secondary_export_label: str | None = None,
+    secondary_export_rate_p: float | None = None,
 ) -> TariffHistoryEntry:
     """Add or replace a tariff history entry for effective_from, preserving any prior baseline."""
     datetime.strptime(effective_from, "%Y-%m-%d")
@@ -360,8 +400,15 @@ def upsert_tariff_history_entry(
                 import_tariff=_side_from_dict(asdict(cfg.import_tariff), TariffSideConfig()),
                 export_tariff=_side_from_dict(asdict(cfg.export_tariff), TariffSideConfig()),
                 created_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                secondary_export_enabled=bool(cfg.secondary_export_enabled),
+                secondary_export_label=cfg.secondary_export_label,
+                secondary_export_rate_p=float(cfg.secondary_export_rate_p),
             )
         )
+
+    sec_en = bool(cfg.secondary_export_enabled) if secondary_export_enabled is None else bool(secondary_export_enabled)
+    sec_lbl = (cfg.secondary_export_label if secondary_export_label is None else secondary_export_label).strip() or "Axle VPP Export"
+    sec_rate = float(cfg.secondary_export_rate_p) if secondary_export_rate_p is None else float(secondary_export_rate_p)
 
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     existing = next((e for e in cfg.tariff_history if e.effective_from == effective_from), None)
@@ -370,6 +417,9 @@ def upsert_tariff_history_entry(
         existing.import_tariff = import_tariff
         existing.export_tariff = export_tariff
         existing.created_at = now_iso
+        existing.secondary_export_enabled = sec_en
+        existing.secondary_export_label = sec_lbl
+        existing.secondary_export_rate_p = sec_rate
         entry = existing
     else:
         entry = TariffHistoryEntry(
@@ -379,6 +429,9 @@ def upsert_tariff_history_entry(
             import_tariff=import_tariff,
             export_tariff=export_tariff,
             created_at=now_iso,
+            secondary_export_enabled=sec_en,
+            secondary_export_label=sec_lbl,
+            secondary_export_rate_p=sec_rate,
         )
         cfg.tariff_history.append(entry)
 
@@ -438,6 +491,9 @@ def load_tariff_config(path: Path) -> TariffConfig:
             comparison_tariffs=[t for t in (raw.get("comparison_tariffs") or []) if isinstance(t, dict)],
             hidden_comparison_presets=[str(x) for x in (raw.get("hidden_comparison_presets") or [])],
             tariff_history=history,
+            secondary_export_enabled=bool(raw.get("secondary_export_enabled", False)),
+            secondary_export_label=str(raw.get("secondary_export_label", "Axle VPP Export") or "Axle VPP Export"),
+            secondary_export_rate_p=float(raw.get("secondary_export_rate_p", 100.0)),
         )
         sync_active_tariff_from_history(loaded)
         return loaded
@@ -936,6 +992,9 @@ def calculate_intraday_costs(
     total_ev_kwh = 0.0
     total_ev_grid_p = 0.0
     total_ev_local_p = 0.0
+    total_vpp_exp_kwh = 0.0
+    total_vpp_exp_p = 0.0
+    sec_exp_enabled, sec_exp_rate = get_effective_secondary_export_for_date(cfg, target_date)
 
     for row in series:
         ep = int(row.get("epoch", 0))
@@ -943,6 +1002,7 @@ def calculate_intraday_costs(
             continue
         slot_i = min(47, max(0, (ep - start_ep) // 1800))
         grid_w = float(row.get("grid_w", row.get("grid_w_avg", 0)) or 0)
+        bat_w = float(row.get("battery_w", row.get("battery_w_avg", 0)) or 0)
         ev_w = max(0.0, float(row.get("ev_w", row.get("ev_w_avg", 0)) or 0))
         # GivEnergy convention: p_grid_out > 0 is export, < 0 is import
         imp_w = max(0.0, -grid_w)
@@ -956,8 +1016,11 @@ def calculate_intraday_costs(
         imp_r, imp_idx = _slot_rate_for_epoch(imp_tariff, ep, imp_slots, imp_idx)
         exp_r, exp_idx = _slot_rate_for_epoch(exp_tariff, ep, exp_slots, exp_idx)
 
+        is_vpp = sec_exp_enabled and exp_w > 150.0 and bat_w > 150.0
+        eff_exp_r = sec_exp_rate if is_vpp else exp_r
+
         imp_cost_p = imp_kwh * imp_r
-        exp_inc_p = exp_kwh * exp_r
+        exp_inc_p = exp_kwh * eff_exp_r
 
         b = buckets[slot_i]
         b["import_kwh"] += imp_kwh
@@ -972,6 +1035,9 @@ def calculate_intraday_costs(
         total_ev_kwh += ev_kwh
         total_ev_grid_p += ev_grid_kwh * imp_r
         total_ev_local_p += ev_local_kwh * exp_r
+        if is_vpp:
+            total_vpp_exp_kwh += exp_kwh
+            total_vpp_exp_p += exp_inc_p
 
     for b in buckets:
         b["import_kwh"] = round(b["import_kwh"], 3)
@@ -991,6 +1057,8 @@ def calculate_intraday_costs(
             "ev_kwh": round(total_ev_kwh, 2),
             "import_cost_gbp": round(total_imp_p / 100.0, 2),
             "export_income_gbp": round(total_exp_p / 100.0, 2),
+            "vpp_export_kwh": round(total_vpp_exp_kwh, 2),
+            "vpp_export_income_gbp": round(total_vpp_exp_p / 100.0, 2),
             "ev_cost_gbp": round(total_ev_cost_p / 100.0, 2),
             "house_cost_gbp": round(total_house_cost_p / 100.0, 2),
             "standing_charge_gbp": round(sc_p / 100.0, 2),
@@ -1069,6 +1137,7 @@ def calculate_daily_costs(
     for s in summaries:
         d_str = s["date_str"]
         imp_tariff, exp_tariff, day_sc_p = get_effective_tariff_for_date(cfg, d_str)
+        sec_exp_enabled, sec_exp_rate = get_effective_secondary_export_for_date(cfg, d_str)
         avg_imp_fallback = _avg_window_rate(imp_tariff)
         avg_exp_fallback = _avg_window_rate(exp_tariff)
         imp_slots = slots_by_code.get(imp_tariff.octopus_tariff_code, []) if imp_tariff.mode == "octopus_api" else []
@@ -1104,20 +1173,23 @@ def calculate_daily_costs(
             for r in rows:
                 ep = int(r["epoch"])
                 gw = float(r.get("grid_w", r.get("grid_w_avg", 0)) or 0)
+                bw = float(r.get("battery_w", r.get("battery_w_avg", 0)) or 0)
                 ev_w = max(0.0, float(r.get("ev_w", r.get("ev_w_avg", 0)) or 0))
                 imp_w = max(0.0, -gw)
+                exp_w = max(0.0, gw)
                 ik = (imp_w * dt_h) / 1000.0
-                ek = (max(0.0, gw) * dt_h) / 1000.0
+                ek = (exp_w * dt_h) / 1000.0
                 ev_k = (ev_w * dt_h) / 1000.0
                 ev_grid_k = (min(ev_w, imp_w) * dt_h) / 1000.0
                 ev_local_k = max(0.0, ev_k - ev_grid_k)
 
                 ir, imp_idx = _slot_rate_for_epoch(imp_tariff, ep, imp_slots, imp_idx)
                 er, exp_idx = _slot_rate_for_epoch(exp_tariff, ep, exp_slots, exp_idx)
+                eff_er = sec_exp_rate if (sec_exp_enabled and exp_w > 150.0 and bw > 150.0) else er
                 raw_imp_kwh += ik
                 raw_exp_kwh += ek
                 raw_imp_p += ik * ir
-                raw_exp_p += ek * er
+                raw_exp_p += ek * eff_er
                 day_ev_kwh += ev_k
                 raw_ev_grid_p += ev_grid_k * ir
                 raw_ev_local_p += ev_local_k * er

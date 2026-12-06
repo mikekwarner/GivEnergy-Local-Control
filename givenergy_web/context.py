@@ -70,6 +70,7 @@ class AppPaths:
     base_dir: Path
     static_dir: Path
     data_dir: Path
+    plugins_dir: Path
     db_path: Path
     config_path: Path
     tariff_config_path: Path

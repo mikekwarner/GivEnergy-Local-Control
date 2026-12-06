@@ -11,8 +11,8 @@ android {
         applicationId = "com.givenergy.localcontrol"
         minSdk = 24
         targetSdk = 36
-        versionCode = 18
-        versionName = "2.3.0"
+        versionCode = 19
+        versionName = "3.0.0"
     }
 
     base {

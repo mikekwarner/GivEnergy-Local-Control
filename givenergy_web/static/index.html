@@ -843,9 +843,10 @@
       </section>
 
       <!-- Tab Buttons -->
-      <nav class="tabs-bar">
+      <nav class="tabs-bar" id="tabs-bar">
         <button class="tab-btn active" onclick="switchTab('live', this)">⚡ Live Power Flow &amp; Timeline</button>
         <button class="tab-btn" onclick="switchTab('history', this)">📈 Historic Analytics &amp; Daily Ledger</button>
+        <button class="tab-btn" id="tab-btn-plugins" style="display:none;" onclick="switchTab('plugins', this)">🧩 Plugins</button>
         <button class="tab-btn" id="tab-btn-forecast" onclick="switchTab('forecast', this)">☀ Solar Forecast</button>
         <button class="tab-btn" id="tab-btn-costs" onclick="switchTab('costs', this)">💷 Costs &amp; Tariffs</button>
         <button class="tab-btn" id="tab-btn-inverter" onclick="switchTab('inverter', this)">⚡ Inverter</button>
@@ -989,6 +990,12 @@
             </table>
           </div>
         </div>
+        <div id="plugin-history-cards"></div>
+      </section>
+
+      <!-- TAB 2B: PLUGINS -->
+      <section class="tab-pane" id="tab-plugins">
+        <div id="plugin-cards-container"></div>
       </section>
 
       <!-- TAB 2A: SOLAR FORECAST (OPEN-METEO) -->
@@ -1598,6 +1605,16 @@
             </table>
           </div>
         </div>
+        <div class="panel" id="plugin-costs-panel" style="display:none; margin-top:16px;">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title">🔌 Monitored Plugin Loads &amp; Estimated Costs</div>
+              <div class="panel-sub" id="plugin-costs-sub">External hardware energy &amp; cost breakdown</div>
+            </div>
+          </div>
+          <div id="plugin-costs-body" style="display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:10px;"></div>
+        </div>
+        <div id="plugin-costs-cards"></div>
       </section>
 
       <!-- TAB: INVERTER FULL CONTROLS & SCHEDULES -->
@@ -2228,6 +2245,23 @@
           </div>
           <div id="settings-fc-summary" style="font-size:12.5px; color:var(--text-muted); line-height:1.6;">
             Not yet configured — click <b>Configure Solar Forecast</b> to enter your coordinates &amp; panel parameters.
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top:16px;">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title">🧩 External Plugins</div>
+              <div class="panel-sub" id="settings-plugins-dir">Manage installed plugins, sidecar health, and upload plugin .zip packages</div>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+              <input type="file" id="plugin-zip-input" accept=".zip" style="display:none;" onchange="uploadPluginZip(this)" />
+              <button class="btn primary" onclick="document.getElementById('plugin-zip-input').click()">⬆ Install Plugin (.zip)</button>
+              <button class="btn" onclick="loadPluginsManager()">⟳ Refresh</button>
+            </div>
+          </div>
+          <div id="settings-plugins-list" style="font-size:12.5px; color:var(--text-muted); line-height:1.6;">
+            Loading plugins…
           </div>
         </div>
 
@@ -2995,6 +3029,7 @@
       updateEvcTab(evc, inv);
       updateDetailsTab(inv, bat, evc, sys);
       drawLiveTimelineChart();
+      _notifyPluginTelemetry(data);
     }
 
     function _formatClockDrift(devStr, refDate) {
@@ -3087,6 +3122,22 @@
         loadSolarForecastConfigSummary();
       } else if (tabId === 'live') {
         drawLiveTimelineChart();
+      } else if (tabId === 'settings') {
+        if (typeof loadPluginsManager === 'function') loadPluginsManager();
+      } else if (tabId === 'plugins') {
+        if (window.GivPlugins) {
+          for (const mod of Object.values(window.GivPlugins)) {
+            if (mod && typeof mod.onActivate === 'function') {
+              try { mod.onActivate(); } catch (e) { console.error('Plugin onActivate error:', e); }
+            }
+          }
+        }
+      } else if (tabId.startsWith('plugin-')) {
+        const pid = tabId.slice(7);
+        const mod = window.GivPlugins && window.GivPlugins[pid];
+        if (mod && typeof mod.onActivate === 'function') {
+          try { mod.onActivate(); } catch (e) { console.error('Plugin onActivate error:', e); }
+        }
       }
     }
 
@@ -4016,17 +4067,55 @@
           dailySummaries = jd.days || [];
         }
 
+        const chartSeriesDefs = [
+          { key: 'solar_w', label: 'Solar PV', color: '#F59E0B', unit: 'W' },
+          { key: 'home_w', label: 'Home Load', color: '#8B5CF6', unit: 'W' },
+          { key: 'battery_w', label: 'Battery', color: '#10B981', unit: 'W' },
+          { key: 'grid_w', label: 'Grid', color: '#06B6D4', unit: 'W' },
+          { key: 'ev_w', label: 'EV Charger', color: '#EC4899', unit: 'W' },
+        ];
+
+        if (historySeries.length > 0) {
+          try {
+            const startEpoch = Number(historySeries[0].epoch || 0);
+            const endEpoch = Number(historySeries[historySeries.length - 1].epoch || 0);
+            if (startEpoch > 0 && endEpoch >= startEpoch) {
+              const resPlug = await fetch(`/api/plugins/historic-series?start_epoch=${startEpoch}&end_epoch=${endEpoch}`);
+              if (resPlug.ok) {
+                const jp = await resPlug.json();
+                const pSeriesList = Array.isArray(jp.series) ? jp.series : [];
+                for (const ps of pSeriesList) {
+                  const key = `plugin_${ps.plugin_id}_${ps.id || 'series'}`;
+                  const byBucket = new Map();
+                  for (const pt of (ps.points || [])) {
+                    const ep = Number(pt.epoch || 0);
+                    byBucket.set(Math.floor(ep / 60) * 60, Number(pt.w || 0));
+                    byBucket.set(Math.floor(ep / 300) * 300, Number(pt.w || 0));
+                  }
+                  for (const row of historySeries) {
+                    const ep = Number(row.epoch || 0);
+                    const val = byBucket.get(Math.floor(ep / 60) * 60) ?? byBucket.get(Math.floor(ep / 300) * 300);
+                    if (val !== undefined) row[key] = val;
+                  }
+                  chartSeriesDefs.push({
+                    key,
+                    label: ps.label || ps.plugin_name || ps.plugin_id,
+                    color: ps.color || '#38BDF8',
+                    unit: 'W',
+                  });
+                }
+              }
+            }
+          } catch (pe) {
+            console.warn('Plugin historic-series fetch error:', pe);
+          }
+        }
+
         renderMultiLineChart(
           'histPowerCanvas',
           'histPowerTooltip',
           historySeries,
-          [
-            { key: 'solar_w', label: 'Solar PV', color: '#F59E0B', unit: 'W' },
-            { key: 'home_w', label: 'Home Load', color: '#8B5CF6', unit: 'W' },
-            { key: 'battery_w', label: 'Battery', color: '#10B981', unit: 'W' },
-            { key: 'grid_w', label: 'Grid', color: '#06B6D4', unit: 'W' },
-            { key: 'ev_w', label: 'EV Charger', color: '#EC4899', unit: 'W' },
-          ],
+          chartSeriesDefs,
           { key: 'soc_pct', label: 'Battery SoC', color: '#38BDF8', min: 0, max: 100 }
         );
 
@@ -6284,6 +6373,50 @@
         _lastCostIntradayData = intra;
         drawCostIntradayChart(intra);
       }
+
+      try {
+        const pCostRes = await fetch(`/api/plugins/daily-energy?end_date=${encodeURIComponent(targetDate)}`);
+        const pPanel = document.getElementById('plugin-costs-panel');
+        const pBody = document.getElementById('plugin-costs-body');
+        if (pCostRes.ok && pPanel && pBody) {
+          const pc = await pCostRes.json();
+          const days = Array.isArray(pc.days) ? pc.days : [];
+          const rateP = Number(pc.import_rate_p || 0);
+          const sym = pc.currency_symbol || '£';
+          const totals = new Map();
+          for (const d of days) {
+            const isTarget = d.date_str === targetDate;
+            for (const item of (d.items || [])) {
+              const k = `${d.plugin_id}:${item.id || item.label}`;
+              const cur = totals.get(k) || { label: item.label || item.id, plugin: d.plugin_name || d.plugin_id, todayKwh: 0, totalKwh: 0 };
+              const kwh = Number(item.kwh || 0);
+              cur.totalKwh += kwh;
+              if (isTarget) cur.todayKwh += kwh;
+              totals.set(k, cur);
+            }
+          }
+          if (totals.size > 0) {
+            pPanel.style.display = 'block';
+            pBody.innerHTML = [...totals.values()]
+              .sort((a, b) => b.totalKwh - a.totalKwh)
+              .map(it => {
+                const todayCost = rateP > 0 ? ` (${sym}${((it.todayKwh * rateP) / 100).toFixed(2)})` : '';
+                const totalCost = rateP > 0 ? ` (${sym}${((it.totalKwh * rateP) / 100).toFixed(2)})` : '';
+                return `
+                  <div style="padding:10px 12px; border-radius:8px; background:rgba(15,23,42,0.6); border:1px solid var(--border);">
+                    <div style="font-weight:600; color:var(--text-main); font-size:13px;">${_escapeHtml(it.label)}</div>
+                    <div style="font-size:11.5px; color:var(--text-muted); margin-top:4px;">Selected day: <b>${it.todayKwh.toFixed(2)} kWh</b>${todayCost}</div>
+                    <div style="font-size:11.5px; color:var(--text-muted);">Period total: <b>${it.totalKwh.toFixed(2)} kWh</b>${totalCost}</div>
+                  </div>
+                `;
+              }).join('');
+          } else {
+            pPanel.style.display = 'none';
+          }
+        }
+      } catch (pe) {
+        console.warn('Plugin daily-energy fetch error:', pe);
+      }
     }
 
     function drawCostIntradayChart(data) {
@@ -6952,11 +7085,251 @@
       }
     });
 
+    // =========================================================================
+    // External Plugin Loader & SDK
+    // =========================================================================
+    window.GivPlugins = window.GivPlugins || {};
+    const _pluginTelemetryListeners = [];
+
+    function _notifyPluginTelemetry(data) {
+      for (const cb of _pluginTelemetryListeners) {
+        try { cb(data); } catch (e) { console.error('Plugin telemetry callback error:', e); }
+      }
+    }
+
+    async function loadPluginsManager() {
+      const box = document.getElementById('settings-plugins-list');
+      const sub = document.getElementById('settings-plugins-dir');
+      if (!box) return;
+      try {
+        const [res, hRes] = await Promise.all([
+          fetch('/api/plugins?include_disabled=true'),
+          fetch('/api/plugins/health').catch(() => null),
+        ]);
+        if (!res.ok) { box.textContent = 'Failed to load plugins.'; return; }
+        const data = await res.json();
+        const healthMap = (hRes && hRes.ok) ? ((await hRes.json()).health || {}) : {};
+        if (sub && data.plugins_dir) sub.textContent = `Directory: ${data.plugins_dir}`;
+        const list = Array.isArray(data.plugins) ? data.plugins : [];
+        if (list.length === 0) {
+          box.innerHTML = 'No plugins installed yet. Click <b>Install Plugin (.zip)</b> to upload one.';
+          return;
+        }
+        box.innerHTML = list.map(p => {
+          const h = healthMap[p.id];
+          const pillCls = !p.enabled ? 'warn' : (p.loaded && (!h || h.ok) ? 'ok' : 'warn');
+          const pillTxt = !p.enabled ? 'Disabled' : (p.error ? 'Error' : (h && !h.ok ? 'Sidecar Offline' : 'Loaded'));
+          const detail = p.error || (h && h.detail) || p.description || '';
+          return `
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 12px; margin-bottom:8px; border-radius:8px; background:rgba(15,23,42,0.55); border:1px solid var(--border);">
+              <div style="min-width:0;">
+                <div style="font-weight:600; color:var(--text-main);">${_escapeHtml(p.name || p.id)} <span style="font-weight:400; color:var(--text-muted);">v${_escapeHtml(p.version || '1.0.0')} (${_escapeHtml((p.slots || [p.slot]).join(', '))})</span></div>
+                <div style="font-size:11.5px; color:var(--text-muted);">${_escapeHtml(detail)}</div>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+                <span class="pill ${pillCls}">${pillTxt}</span>
+                <button class="btn" onclick="togglePluginEnabled('${_escapeHtml(p.id)}', ${!p.enabled})">${p.enabled ? 'Disable' : 'Enable'}</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        box.textContent = `Plugin manager error: ${e}`;
+      }
+    }
+
+    async function togglePluginEnabled(pluginId, enabled) {
+      try {
+        const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/enabled`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled }),
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          showToast(`Plugin '${pluginId}' ${enabled ? 'enabled' : 'disabled'}. Restart GivEnergy service to apply.`);
+          loadPluginsManager();
+        } else {
+          showToast(data.detail || 'Failed to update plugin state');
+        }
+      } catch (e) {
+        showToast(`Failed to update plugin: ${e}`);
+      }
+    }
+
+    async function uploadPluginZip(inputEl) {
+      const file = inputEl && inputEl.files && inputEl.files[0];
+      if (!file) return;
+      try {
+        const res = await fetch('/api/plugins/install', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/zip' },
+          body: file,
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          showToast(`Installed plugin '${data.id}'. Restart GivEnergy service to activate.`);
+          loadPluginsManager();
+        } else {
+          showToast(data.detail || 'Plugin install failed');
+        }
+      } catch (e) {
+        showToast(`Plugin upload failed: ${e}`);
+      } finally {
+        inputEl.value = '';
+      }
+    }
+
+    async function initPlugins() {
+      try {
+        const res = await fetch('/api/plugins');
+        if (!res.ok) return;
+        const payload = await res.json();
+        const plugins = Array.isArray(payload.plugins) ? payload.plugins : [];
+        if (plugins.length === 0) return;
+
+        const cardsRoot = document.getElementById('plugin-cards-container');
+        const pluginsTabBtn = document.getElementById('tab-btn-plugins');
+        const historyRoot = document.getElementById('plugin-history-cards');
+        const costsRoot = document.getElementById('plugin-costs-cards');
+        const tabsBar = document.getElementById('tabs-bar');
+        const mainPaneParent = document.getElementById('tab-live').parentElement;
+        let hasPluginsTabCard = false;
+
+        for (const p of plugins) {
+          if (!p.loaded || !p.entry_js_url) continue;
+
+          const slots = Array.isArray(p.slots) && p.slots.length > 0 ? p.slots : [p.slot || 'dashboard_card'];
+          const mountTargets = [];
+          for (const slotName of slots) {
+            if (slotName === 'tab' && tabsBar && mainPaneParent) {
+              const tabId = `plugin-${p.id}`;
+              const btn = document.createElement('button');
+              btn.className = 'tab-btn';
+              btn.id = `tab-btn-${tabId}`;
+              btn.textContent = p.tab_label || p.name || p.id;
+              btn.onclick = function() { switchTab(tabId, btn); };
+              tabsBar.appendChild(btn);
+
+              const sec = document.createElement('section');
+              sec.className = 'tab-pane';
+              sec.id = `tab-${tabId}`;
+              mainPaneParent.appendChild(sec);
+              mountTargets.push({ el: sec, slot: 'tab' });
+            } else if (slotName === 'history_card' && historyRoot) {
+              const wrapper = document.createElement('div');
+              wrapper.id = `plugin-history-card-${p.id}`;
+              historyRoot.appendChild(wrapper);
+              mountTargets.push({ el: wrapper, slot: 'history_card' });
+            } else if (slotName === 'costs_card' && costsRoot) {
+              const wrapper = document.createElement('div');
+              wrapper.id = `plugin-costs-card-${p.id}`;
+              costsRoot.appendChild(wrapper);
+              mountTargets.push({ el: wrapper, slot: 'costs_card' });
+            } else if (cardsRoot) {
+              const section = document.createElement('div');
+              section.className = 'plugin-named-section';
+              section.id = `plugin-card-${p.id}`;
+              section.style.marginBottom = '18px';
+              section.innerHTML = `<div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--text-muted);margin:0 0 6px 2px;">${_escapeHtml(p.name || p.id)} <span style="font-weight:400;">v${_escapeHtml(p.version || '1.0.0')}</span></div>`;
+              const mountBox = document.createElement('div');
+              section.appendChild(mountBox);
+              cardsRoot.appendChild(section);
+              mountTargets.push({ el: mountBox, slot: slotName });
+              hasPluginsTabCard = true;
+            }
+          }
+          if (hasPluginsTabCard && pluginsTabBtn) {
+            pluginsTabBtn.style.display = '';
+          }
+
+          if (mountTargets.length === 0) continue;
+
+          const sdk = {
+            plugin: p,
+            apiBase: `/api/plugins/${p.id}`,
+            getLatestTelemetry: () => latestPayload,
+            onTelemetry: (cb) => {
+              if (typeof cb !== 'function') return () => {};
+              _pluginTelemetryListeners.push(cb);
+              if (latestPayload) {
+                try { cb(latestPayload); } catch (e) {}
+              }
+              return () => {
+                const idx = _pluginTelemetryListeners.indexOf(cb);
+                if (idx >= 0) _pluginTelemetryListeners.splice(idx, 1);
+              };
+            },
+            getConfig: async () => {
+              const r = await fetch(`/api/plugins/${p.id}/config`);
+              return r.ok ? r.json() : {};
+            },
+            saveConfig: async (cfg) => {
+              const r = await fetch(`/api/plugins/${p.id}/config`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(cfg || {}),
+              });
+              return r.ok ? r.json() : { ok: false };
+            },
+            getHistory: async (mode = 'intraday', params = {}) => {
+              const qs = new URLSearchParams(params).toString();
+              const path = mode === 'daily' ? '/api/history/daily' : (mode === 'range' ? '/api/history/range' : '/api/history/intraday');
+              const r = await fetch(qs ? `${path}?${qs}` : path);
+              return r.ok ? r.json() : {};
+            },
+            renderMultiLineChart,
+            ui: {
+              renderTable: (targetEl, opts = {}) => {
+                if (!targetEl) return;
+                const cols = Array.isArray(opts.columns) ? opts.columns : [];
+                const rows = Array.isArray(opts.rows) ? opts.rows : [];
+                const footer = Array.isArray(opts.footerRow) ? opts.footerRow : null;
+                const emptyText = opts.emptyText || 'No data available.';
+                const thead = cols.length ? `<thead><tr>${cols.map(c => `<th>${_escapeHtml(c)}</th>`).join('')}</tr></thead>` : '';
+                const tbody = rows.length
+                  ? `<tbody>${rows.map(r => `<tr>${r.map(cell => `<td>${_escapeHtml(cell)}</td>`).join('')}</tr>`).join('')}</tbody>`
+                  : `<tbody><tr><td colspan="${Math.max(1, cols.length)}" style="text-align:center;color:var(--text-muted);">${_escapeHtml(emptyText)}</td></tr></tbody>`;
+                const tfoot = footer ? `<tfoot><tr style="font-weight:700;">${footer.map(cell => `<td>${_escapeHtml(cell)}</td>`).join('')}</tr></tfoot>` : '';
+                targetEl.innerHTML = `<div class="data-table-wrap"><table class="data-table">${thead}${tbody}${tfoot}</table></div>`;
+              },
+            },
+          };
+
+          const script = document.createElement('script');
+          script.src = `${p.entry_js_url}?v=${Date.now()}`;
+          script.async = true;
+          script.onload = () => {
+            const mod = window.GivPlugins[p.id];
+            if (mod && typeof mod.mount === 'function') {
+              if (typeof mod.unmount === 'function') {
+                try { mod.unmount(); } catch (e) {}
+              }
+              for (const mt of mountTargets) {
+                try {
+                  mod.mount(mt.el, sdk, mt.slot);
+                } catch (e) {
+                  console.error(`Plugin '${p.id}' mount error (${mt.slot}):`, e);
+                }
+              }
+            }
+          };
+          script.onerror = () => {
+            console.error(`Failed to load plugin script: ${p.entry_js_url}`);
+          };
+          document.body.appendChild(script);
+        }
+      } catch (e) {
+        console.error('Plugin discovery error:', e);
+      }
+    }
+
     connectWebSocket();
     fetchSnapshotFallback();
     refreshCostKpiCard();
     setInterval(refreshCostKpiCard, 60000);
     requestAnimationFrame(renderPowerFlowLoop);
+    initPlugins();
 
     const initialTab = new URLSearchParams(window.location.search).get('tab');
     if (initialTab && document.getElementById('tab-' + initialTab)) {

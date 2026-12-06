@@ -16,6 +16,7 @@ from givenergy_web.config import load_config
 from givenergy_web.context import AppContext, AppPaths, WebSocketHub, is_authorized, is_funnel_request
 from givenergy_web.database import HistoricDatabase
 from givenergy_web.platform_adapter import PlatformAdapter, get_platform_adapter
+from givenergy_web.plugins import PluginManager
 from givenergy_web.poller import AsyncPlantPoller
 from givenergy_web.routes import backup, solar, system, tariffs, telemetry
 from givenergy_web.solar_forecast import SolarForecastStore, load_solar_forecast_config
@@ -73,15 +74,18 @@ _FUNNEL_LOGIN_HTML = """<!DOCTYPE html>
 </html>"""
 
 
-def resolve_app_paths(data_dir: Path | None = None) -> AppPaths:
+def resolve_app_paths(data_dir: Path | None = None, plugins_dir: Path | None = None) -> AppPaths:
     """Resolve mutable data and configuration paths from arguments or environment variables."""
     resolved_data = data_dir or Path(os.environ.get("GIVENERGY_DATA_DIR", str(BASE_DIR.parent / "data")))
     db_path = Path(os.environ.get("GIVENERGY_DB_PATH", str(resolved_data / "givenergy_history.db")))
     effective_data = db_path.parent
+    env_plugins = os.environ.get("GIVENERGY_PLUGINS_DIR", "").strip()
+    resolved_plugins = plugins_dir or (Path(env_plugins) if env_plugins else (effective_data / "plugins"))
     return AppPaths(
         base_dir=BASE_DIR,
         static_dir=STATIC_DIR,
         data_dir=effective_data,
+        plugins_dir=resolved_plugins,
         db_path=db_path,
         config_path=Path(os.environ.get("GIVENERGY_CONFIG_PATH", str(effective_data / "property_config.json"))),
         tariff_config_path=Path(
@@ -114,11 +118,13 @@ async def _solar_forecast_periodic_sync_loop(ctx: AppContext) -> None:
 def create_app(
     *,
     data_dir: Path | None = None,
+    plugins_dir: Path | None = None,
     db_flush_interval_s: float | None = None,
     platform_adapter: PlatformAdapter | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application without import-time I/O."""
-    paths = resolve_app_paths(data_dir)
+    paths = resolve_app_paths(data_dir, plugins_dir=plugins_dir)
+    plugin_manager = PluginManager(paths.plugins_dir)
     flush_s = (
         float(db_flush_interval_s)
         if db_flush_interval_s is not None
@@ -159,6 +165,7 @@ def create_app(
         fastapi_app.state.ctx = ctx
 
         await poller.start()
+        await plugin_manager.start_all(ctx)
         sync_task = asyncio.create_task(_octopus_periodic_sync_loop(ctx))
         solar_sync_task = asyncio.create_task(_solar_forecast_periodic_sync_loop(ctx))
         try:
@@ -166,6 +173,7 @@ def create_app(
         finally:
             sync_task.cancel()
             solar_sync_task.cancel()
+            await plugin_manager.stop_all(ctx)
             await poller.stop()
 
     fastapi_app = FastAPI(
@@ -203,6 +211,9 @@ def create_app(
     fastapi_app.include_router(solar.router)
     fastapi_app.include_router(system.router)
     fastapi_app.include_router(backup.router)
+
+    fastapi_app.state.plugin_manager = plugin_manager
+    plugin_manager.discover_and_register(fastapi_app)
 
     return fastapi_app
 

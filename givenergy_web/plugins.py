@@ -215,6 +215,97 @@ class PluginManager:
                 "currency_symbol": currency_symbol,
             }
 
+        @fastapi_app.get("/api/plugins/daily-costs")
+        async def plugins_daily_costs(
+            request: Request,
+            start_date: str | None = Query(default=None),
+            end_date: str | None = Query(default=None),
+        ) -> dict[str, Any]:
+            ctx = getattr(request.app.state, "ctx", None)
+            plugin_entries: list[dict[str, Any]] = []
+            by_date: dict[str, dict[str, Any]] = {}
+
+            for p in self.plugins:
+                if p.error or p.module is None:
+                    continue
+                fn = getattr(p.module, "get_daily_costs", None)
+                if not callable(fn):
+                    continue
+                try:
+                    sig = inspect.signature(fn)
+                    n_params = len(sig.parameters)
+                    if n_params >= 3:
+                        raw = await _maybe_await(fn(ctx, start_date, end_date))
+                    elif n_params >= 1:
+                        raw = await _maybe_await(fn(ctx))
+                    else:
+                        raw = await _maybe_await(fn())
+                except Exception as exc:
+                    logger.warning("Plugin '%s' get_daily_costs failed: %s", p.id, exc)
+                    continue
+
+                if isinstance(raw, dict):
+                    default_label = str(raw.get("label") or p.name or p.id)
+                    default_add = bool(raw.get("additive_to_total", False))
+                    raw_days = raw.get("days") or []
+                elif isinstance(raw, list):
+                    default_label = str(p.name or p.id)
+                    default_add = False
+                    raw_days = raw
+                else:
+                    continue
+
+                norm_days: list[dict[str, Any]] = []
+                plugin_label = default_label
+                plugin_additive = default_add
+                for d in raw_days:
+                    if not isinstance(d, dict) or not d.get("date_str"):
+                        continue
+                    ds = str(d["date_str"])
+                    cost = round(float(d.get("cost_gbp") or 0.0), 4)
+                    kwh = round(float(d.get("kwh") or 0.0), 3) if d.get("kwh") is not None else None
+                    lbl = str(d.get("label") or default_label)
+                    add = bool(d.get("additive_to_total", default_add))
+                    plugin_label = lbl
+                    plugin_additive = add
+                    norm_days.append(
+                        {
+                            "date_str": ds,
+                            "label": lbl,
+                            "cost_gbp": cost,
+                            "kwh": kwh,
+                            "additive_to_total": add,
+                        }
+                    )
+                    bucket = by_date.setdefault(
+                        ds, {"additive_cost_gbp": 0.0, "subset_cost_gbp": 0.0, "items": []}
+                    )
+                    if add:
+                        bucket["additive_cost_gbp"] = round(bucket["additive_cost_gbp"] + cost, 4)
+                    else:
+                        bucket["subset_cost_gbp"] = round(bucket["subset_cost_gbp"] + cost, 4)
+                    bucket["items"].append(
+                        {
+                            "plugin_id": p.id,
+                            "label": lbl,
+                            "cost_gbp": cost,
+                            "kwh": kwh,
+                            "additive_to_total": add,
+                        }
+                    )
+
+                plugin_entries.append(
+                    {
+                        "plugin_id": p.id,
+                        "plugin_name": p.name,
+                        "label": plugin_label,
+                        "additive_to_total": plugin_additive,
+                        "days": norm_days,
+                    }
+                )
+
+            return {"ok": True, "plugins": plugin_entries, "by_date": by_date}
+
         @fastapi_app.post("/api/plugins/{plugin_id}/enabled")
         async def set_plugin_enabled(plugin_id: str, payload: PluginEnabledRequest) -> dict[str, Any]:
             if not _PLUGIN_ID_RE.match(plugin_id):

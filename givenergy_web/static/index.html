@@ -846,9 +846,9 @@
       <nav class="tabs-bar" id="tabs-bar">
         <button class="tab-btn active" onclick="switchTab('live', this)">⚡ Live Power Flow &amp; Timeline</button>
         <button class="tab-btn" onclick="switchTab('history', this)">📈 Historic Analytics &amp; Daily Ledger</button>
-        <button class="tab-btn" id="tab-btn-plugins" style="display:none;" onclick="switchTab('plugins', this)">🧩 Plugins</button>
         <button class="tab-btn" id="tab-btn-forecast" onclick="switchTab('forecast', this)">☀ Solar Forecast</button>
-        <button class="tab-btn" id="tab-btn-costs" onclick="switchTab('costs', this)">💷 Costs &amp; Tariffs</button>
+        <button class="tab-btn" id="tab-btn-costs" onclick="switchTab('costs', this)">💷 Electricity Costs</button>
+        <button class="tab-btn" id="tab-btn-total-costs" onclick="switchTab('total-costs', this)">💰 Total Costs</button>
         <button class="tab-btn" id="tab-btn-inverter" onclick="switchTab('inverter', this)">⚡ Inverter</button>
         <button class="tab-btn" id="tab-btn-bms" onclick="switchTab('bms', this)">🔋 Battery &amp; BMS</button>
         <button class="tab-btn" id="tab-btn-evc" onclick="switchTab('evc', this)">🚗 EV Charger</button>
@@ -991,11 +991,6 @@
           </div>
         </div>
         <div id="plugin-history-cards"></div>
-      </section>
-
-      <!-- TAB 2B: PLUGINS -->
-      <section class="tab-pane" id="tab-plugins">
-        <div id="plugin-cards-container"></div>
       </section>
 
       <!-- TAB 2A: SOLAR FORECAST (OPEN-METEO) -->
@@ -1615,6 +1610,52 @@
           <div id="plugin-costs-body" style="display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:10px;"></div>
         </div>
         <div id="plugin-costs-cards"></div>
+      </section>
+
+      <!-- TAB: TOTAL COSTS (ELECTRICITY + ADDITIVE PLUGINS) -->
+      <section class="tab-pane" id="tab-total-costs">
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:10px; margin-bottom:14px;">
+          <div class="kpi-card" style="--accent: #EF4444;">
+            <div class="kpi-title">🏠 Home Cost (Today)</div>
+            <div class="kpi-val" id="tc-home-cost">£0.00</div>
+            <div class="kpi-sub" id="tc-home-sub">Excl. standing &amp; EV</div>
+          </div>
+          <div class="kpi-card" style="--accent: #38BDF8;">
+            <div class="kpi-title">🚗 EV Cost (Today)</div>
+            <div class="kpi-val" id="tc-ev-cost">£0.00</div>
+            <div class="kpi-sub" id="tc-ev-sub">0.00 kWh charged</div>
+          </div>
+          <div class="kpi-card" style="--accent: #34D399;">
+            <div class="kpi-title">⬆ Export Income (Today)</div>
+            <div class="kpi-val" id="tc-export-income">£0.00</div>
+            <div class="kpi-sub" id="tc-export-sub">0.00 kWh exported</div>
+          </div>
+          <div id="tc-plugin-cards" style="display:contents;"></div>
+          <div class="kpi-card" style="--accent: #F59E0B;">
+            <div class="kpi-title">💰 Total Cost (Today)</div>
+            <div class="kpi-val" id="tc-total-cost">£0.00</div>
+            <div class="kpi-sub" id="tc-total-sub">Electricity Net + Additive Plugins</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title">Total Daily Costs (Last 30 Days)</div>
+              <div class="panel-sub" id="tc-table-sub">Combines GivEnergy Electricity Net Cost with additive external plugin costs (subset plugins shown for reference only)</div>
+            </div>
+            <button class="btn" onclick="loadTotalCostsTab()">⟳ Refresh</button>
+          </div>
+          <div class="data-table-wrap" style="max-height:560px;">
+            <table class="data-table">
+              <thead id="tc-thead"></thead>
+              <tbody id="tc-tbody">
+                <tr><td style="text-align:center; color:var(--text-muted);">Loading total costs…</td></tr>
+              </tbody>
+              <tfoot id="tc-tfoot"></tfoot>
+            </table>
+          </div>
+        </div>
       </section>
 
       <!-- TAB: INVERTER FULL CONTROLS & SCHEDULES -->
@@ -3106,6 +3147,8 @@
         loadSolarForecastTab();
       } else if (tabId === 'costs') {
         loadCostsTab();
+      } else if (tabId === 'total-costs') {
+        loadTotalCostsTab();
       } else if (tabId === 'bms') {
         const b = getSelectedBattery();
         if (b) drawBmsCellsChart(b);
@@ -3124,14 +3167,6 @@
         drawLiveTimelineChart();
       } else if (tabId === 'settings') {
         if (typeof loadPluginsManager === 'function') loadPluginsManager();
-      } else if (tabId === 'plugins') {
-        if (window.GivPlugins) {
-          for (const mod of Object.values(window.GivPlugins)) {
-            if (mod && typeof mod.onActivate === 'function') {
-              try { mod.onActivate(); } catch (e) { console.error('Plugin onActivate error:', e); }
-            }
-          }
-        }
       } else if (tabId.startsWith('plugin-')) {
         const pid = tabId.slice(7);
         const mod = window.GivPlugins && window.GivPlugins[pid];
@@ -7097,6 +7132,157 @@
       }
     }
 
+    async function loadTotalCostsTab() {
+      const thead = document.getElementById('tc-thead');
+      const tbody = document.getElementById('tc-tbody');
+      const tfoot = document.getElementById('tc-tfoot');
+      if (!thead || !tbody || !tfoot) return;
+
+      try {
+        const [elecRes, plugRes] = await Promise.all([
+          fetch('/api/costs/summary?days=30&period=days'),
+          fetch('/api/plugins/daily-costs').catch(() => null),
+        ]);
+        if (!elecRes.ok) return;
+        const elec = await elecRes.json();
+        const plugData = (plugRes && plugRes.ok) ? await plugRes.json() : { plugins: [], by_date: {} };
+
+        const sym = elec.currency_symbol || '£';
+        const fmtMoney = (v) => `${Number(v) < 0 ? '-' : ''}${sym}${Math.abs(Number(v || 0)).toFixed(2)}`;
+        const todayStr = _todayIso();
+        const td = elec.today || {};
+        const tdPlug = (plugData.by_date && plugData.by_date[todayStr]) || { additive_cost_gbp: 0, subset_cost_gbp: 0, items: [] };
+
+        const tdHome = Number(td.house_cost_gbp ?? td.import_cost_gbp ?? 0);
+        const tdEv = Number(td.ev_cost_gbp || 0);
+        const tdExp = Number(td.export_income_gbp || 0);
+        const tdElecNet = Number(td.net_cost_gbp || 0);
+        const tdPlugAdd = Number(tdPlug.additive_cost_gbp || 0);
+        const tdPlugSub = Number(tdPlug.subset_cost_gbp || 0);
+        const tdTotal = tdElecNet + tdPlugAdd;
+
+        document.getElementById('tc-home-cost').textContent = fmtMoney(tdHome);
+        document.getElementById('tc-ev-cost').textContent = fmtMoney(tdEv);
+        document.getElementById('tc-ev-sub').textContent = `${Number(td.ev_kwh || 0).toFixed(2)} kWh charged`;
+        document.getElementById('tc-export-income').textContent = fmtMoney(tdExp);
+        document.getElementById('tc-export-sub').textContent = `${Number(td.export_kwh || 0).toFixed(2)} kWh exported`;
+        const pluginList = Array.isArray(plugData.plugins) ? plugData.plugins : [];
+        const pluginDayMaps = pluginList.map(p => ({
+          id: p.plugin_id,
+          label: p.label || p.plugin_name || p.plugin_id,
+          additive: Boolean(p.additive_to_total),
+          byDate: new Map((p.days || []).map(d => [d.date_str, d])),
+        }));
+
+        const plugCardsEl = document.getElementById('tc-plugin-cards');
+        if (plugCardsEl) {
+          plugCardsEl.innerHTML = pluginDayMaps.map(pm => {
+            const d = pm.byDate.get(todayStr);
+            const c = d ? Number(d.cost_gbp || 0) : 0;
+            const kwh = (d && d.kwh !== null && d.kwh !== undefined) ? Number(d.kwh) : null;
+            const sub = `${kwh !== null ? `${kwh.toFixed(2)} kWh • ` : ''}${pm.additive ? 'Added to total' : 'Subset of Electricity'}`;
+            return `<div class="kpi-card" style="--accent: #A78BFA;">` +
+              `<div class="kpi-title">${_escapeHtml(pm.label)} (Today)</div>` +
+              `<div class="kpi-val">${fmtMoney(c)}</div>` +
+              `<div class="kpi-sub">${_escapeHtml(sub)}</div>` +
+              `</div>`;
+          }).join('');
+        }
+
+        document.getElementById('tc-total-cost').textContent = fmtMoney(tdTotal);
+        document.getElementById('tc-total-sub').textContent = tdPlugAdd !== 0
+          ? `Elec Net ${fmtMoney(tdElecNet)} + Plugins ${fmtMoney(tdPlugAdd)}`
+          : `Elec Net ${fmtMoney(tdElecNet)}`;
+
+        const elecDays = (elec.daily && elec.daily.days) || [];
+
+        const allDatesSet = new Set(elecDays.map(d => d.date_str));
+        for (const pm of pluginDayMaps) {
+          for (const ds of pm.byDate.keys()) allDatesSet.add(ds);
+        }
+        const sortedDates = [...allDatesSet].sort((a, b) => b.localeCompare(a)).slice(0, 30);
+        const elecByDate = new Map(elecDays.map(d => [d.date_str, d]));
+
+        thead.innerHTML = `<tr>` +
+          `<th>Date</th>` +
+          `<th>Home Cost</th>` +
+          `<th>EV Cost</th>` +
+          `<th>Standing</th>` +
+          `<th>Export</th>` +
+          `<th>Electricity Net</th>` +
+          pluginDayMaps.map(pm => `<th>${_escapeHtml(pm.label)} <span style="font-weight:400;font-size:10px;color:var(--text-muted);">(${pm.additive ? 'add' : 'subset'})</span></th>`).join('') +
+          `<th>Total Cost</th>` +
+          `<th>Cumulative Total</th>` +
+          `</tr>`;
+
+        if (sortedDates.length === 0) {
+          tbody.innerHTML = `<tr><td colspan="${8 + pluginDayMaps.length}" style="text-align:center;color:var(--text-muted);">No cost history recorded yet.</td></tr>`;
+          tfoot.innerHTML = '';
+          return;
+        }
+
+        const rows = sortedDates.map(ds => {
+          const e = elecByDate.get(ds) || {};
+          const home = Number(e.house_cost_gbp ?? e.import_cost_gbp ?? 0);
+          const ev = Number(e.ev_cost_gbp || 0);
+          const sc = Number(e.standing_charge_gbp || 0);
+          const exp = Number(e.export_income_gbp || 0);
+          const elecNet = Number(e.net_cost_gbp || 0);
+          let plugAdd = 0;
+          const plugCells = pluginDayMaps.map(pm => {
+            const d = pm.byDate.get(ds);
+            const c = d ? Number(d.cost_gbp || 0) : 0;
+            if (pm.additive) plugAdd += c;
+            return { cost: c, kwh: d && d.kwh !== null ? Number(d.kwh) : null };
+          });
+          const total = elecNet + plugAdd;
+          return { ds, home, ev, sc, exp, elecNet, plugCells, plugAdd, total };
+        });
+
+        const cumTotals = new Array(rows.length);
+        let cum = 0;
+        for (let i = rows.length - 1; i >= 0; i--) {
+          cum += rows[i].total;
+          cumTotals[i] = cum;
+        }
+
+        tbody.innerHTML = rows.map((r, idx) => `<tr>` +
+          `<td><b>${_escapeHtml(r.ds)}</b></td>` +
+          `<td>${fmtMoney(r.home)}</td>` +
+          `<td>${fmtMoney(r.ev)}</td>` +
+          `<td>${fmtMoney(r.sc)}</td>` +
+          `<td style="color:#34D399;">${fmtMoney(r.exp)}</td>` +
+          `<td><b>${fmtMoney(r.elecNet)}</b></td>` +
+          r.plugCells.map(pc => `<td title="${pc.kwh !== null ? `${pc.kwh.toFixed(2)} kWh` : ''}">${fmtMoney(pc.cost)}</td>`).join('') +
+          `<td style="color:#F59E0B;"><b>${fmtMoney(r.total)}</b></td>` +
+          `<td style="color:#38BDF8;"><b>${fmtMoney(cumTotals[idx])}</b></td>` +
+          `</tr>`).join('');
+
+        const totHome = rows.reduce((a, r) => a + r.home, 0);
+        const totEv = rows.reduce((a, r) => a + r.ev, 0);
+        const totSc = rows.reduce((a, r) => a + r.sc, 0);
+        const totExp = rows.reduce((a, r) => a + r.exp, 0);
+        const totElecNet = rows.reduce((a, r) => a + r.elecNet, 0);
+        const totPlugCols = pluginDayMaps.map((_, i) => rows.reduce((a, r) => a + r.plugCells[i].cost, 0));
+        const totPlugAdd = rows.reduce((a, r) => a + r.plugAdd, 0);
+        const totAll = rows.reduce((a, r) => a + r.total, 0);
+
+        tfoot.innerHTML = `<tr style="font-weight:700;background:rgba(15,23,42,0.8);">` +
+          `<td>Total (${rows.length}d)</td>` +
+          `<td>${fmtMoney(totHome)}</td>` +
+          `<td>${fmtMoney(totEv)}</td>` +
+          `<td>${fmtMoney(totSc)}</td>` +
+          `<td style="color:#34D399;">${fmtMoney(totExp)}</td>` +
+          `<td>${fmtMoney(totElecNet)}</td>` +
+          totPlugCols.map(c => `<td>${fmtMoney(c)}</td>`).join('') +
+          `<td style="color:#F59E0B;">${fmtMoney(totAll)}</td>` +
+          `<td style="color:#38BDF8;">${fmtMoney(totAll)}</td>` +
+          `</tr>`;
+      } catch (e) {
+        console.error('Total costs load error:', e);
+      }
+    }
+
     async function loadPluginsManager() {
       const box = document.getElementById('settings-plugins-list');
       const sub = document.getElementById('settings-plugins-dir');
@@ -7188,35 +7374,19 @@
         const plugins = Array.isArray(payload.plugins) ? payload.plugins : [];
         if (plugins.length === 0) return;
 
-        const cardsRoot = document.getElementById('plugin-cards-container');
-        const pluginsTabBtn = document.getElementById('tab-btn-plugins');
+        const forecastBtn = document.getElementById('tab-btn-forecast');
         const historyRoot = document.getElementById('plugin-history-cards');
         const costsRoot = document.getElementById('plugin-costs-cards');
         const tabsBar = document.getElementById('tabs-bar');
         const mainPaneParent = document.getElementById('tab-live').parentElement;
-        let hasPluginsTabCard = false;
 
         for (const p of plugins) {
           if (!p.loaded || !p.entry_js_url) continue;
 
-          const slots = Array.isArray(p.slots) && p.slots.length > 0 ? p.slots : [p.slot || 'dashboard_card'];
+          const slots = Array.isArray(p.slots) && p.slots.length > 0 ? p.slots : [p.slot || 'tab'];
           const mountTargets = [];
           for (const slotName of slots) {
-            if (slotName === 'tab' && tabsBar && mainPaneParent) {
-              const tabId = `plugin-${p.id}`;
-              const btn = document.createElement('button');
-              btn.className = 'tab-btn';
-              btn.id = `tab-btn-${tabId}`;
-              btn.textContent = p.tab_label || p.name || p.id;
-              btn.onclick = function() { switchTab(tabId, btn); };
-              tabsBar.appendChild(btn);
-
-              const sec = document.createElement('section');
-              sec.className = 'tab-pane';
-              sec.id = `tab-${tabId}`;
-              mainPaneParent.appendChild(sec);
-              mountTargets.push({ el: sec, slot: 'tab' });
-            } else if (slotName === 'history_card' && historyRoot) {
+            if (slotName === 'history_card' && historyRoot) {
               const wrapper = document.createElement('div');
               wrapper.id = `plugin-history-card-${p.id}`;
               historyRoot.appendChild(wrapper);
@@ -7226,21 +7396,25 @@
               wrapper.id = `plugin-costs-card-${p.id}`;
               costsRoot.appendChild(wrapper);
               mountTargets.push({ el: wrapper, slot: 'costs_card' });
-            } else if (cardsRoot) {
-              const section = document.createElement('div');
-              section.className = 'plugin-named-section';
-              section.id = `plugin-card-${p.id}`;
-              section.style.marginBottom = '18px';
-              section.innerHTML = `<div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--text-muted);margin:0 0 6px 2px;">${_escapeHtml(p.name || p.id)} <span style="font-weight:400;">v${_escapeHtml(p.version || '1.0.0')}</span></div>`;
-              const mountBox = document.createElement('div');
-              section.appendChild(mountBox);
-              cardsRoot.appendChild(section);
-              mountTargets.push({ el: mountBox, slot: slotName });
-              hasPluginsTabCard = true;
+            } else if (tabsBar && mainPaneParent) {
+              const tabId = `plugin-${p.id}`;
+              const btn = document.createElement('button');
+              btn.className = 'tab-btn';
+              btn.id = `tab-btn-${tabId}`;
+              btn.textContent = p.tab_label || p.name || p.id;
+              btn.onclick = function() { switchTab(tabId, btn); };
+              if (forecastBtn && forecastBtn.parentElement === tabsBar) {
+                tabsBar.insertBefore(btn, forecastBtn);
+              } else {
+                tabsBar.appendChild(btn);
+              }
+
+              const sec = document.createElement('section');
+              sec.className = 'tab-pane';
+              sec.id = `tab-${tabId}`;
+              mainPaneParent.appendChild(sec);
+              mountTargets.push({ el: sec, slot: 'tab' });
             }
-          }
-          if (hasPluginsTabCard && pluginsTabBtn) {
-            pluginsTabBtn.style.display = '';
           }
 
           if (mountTargets.length === 0) continue;

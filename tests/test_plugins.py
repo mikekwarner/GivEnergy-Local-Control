@@ -56,8 +56,8 @@ async def _asgi_get(app: FastAPI, path: str) -> tuple[int, bytes]:
 
 
 class TestPlugins(unittest.TestCase):
-    def test_version_is_3_0_0(self) -> None:
-        self.assertEqual(__version__, "3.0.0")
+    def test_version_is_3_1_0(self) -> None:
+        self.assertEqual(__version__, "3.1.0")
 
     def test_empty_plugins_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,6 +237,37 @@ class TestPlugins(unittest.TestCase):
             self.assertEqual(s_d, 200)
             de = json.loads(b_d.decode("utf-8"))
             self.assertEqual(de["days"][0]["items"][0]["kwh"], 2.5)
+
+    def test_plugin_daily_costs_additive_and_subset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            plugins_dir = tmp_path / "plugins"
+
+            p1 = plugins_dir / "tapo_sub"
+            p1.mkdir(parents=True)
+            (p1 / "plugin.json").write_text(json.dumps({"id": "tapo_sub", "slot": "tab", "tab_label": "Tapo"}), encoding="utf-8")
+            (p1 / "backend.py").write_text(
+                "def get_daily_costs(ctx):\n"
+                "    return {'label': 'Tapo Plugs', 'additive_to_total': False, 'days': [{'date_str': '2026-12-08', 'cost_gbp': 0.50, 'kwh': 2.0}]}\n",
+                encoding="utf-8",
+            )
+
+            p2 = plugins_dir / "gas_add"
+            p2.mkdir(parents=True)
+            (p2 / "plugin.json").write_text(json.dumps({"id": "gas_add", "slot": "tab", "tab_label": "Gas"}), encoding="utf-8")
+            (p2 / "backend.py").write_text(
+                "def get_daily_costs(ctx):\n"
+                "    return {'label': 'Gas', 'additive_to_total': True, 'days': [{'date_str': '2026-12-08', 'cost_gbp': 1.75, 'kwh': 22.0}]}\n",
+                encoding="utf-8",
+            )
+
+            app = create_app(data_dir=tmp_path / "data", plugins_dir=plugins_dir)
+            status, body = asyncio.run(_asgi_get(app, "/api/plugins/daily-costs"))
+            self.assertEqual(status, 200)
+            dc = json.loads(body.decode("utf-8"))
+            self.assertTrue(dc["ok"])
+            self.assertEqual(dc["by_date"]["2026-12-08"]["subset_cost_gbp"], 0.5)
+            self.assertEqual(dc["by_date"]["2026-12-08"]["additive_cost_gbp"], 1.75)
 
 
 if __name__ == "__main__":

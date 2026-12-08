@@ -58,7 +58,7 @@ Plugins extend the FastAPI backend and Web Dashboard **without modifying the Giv
 | `name` | `string` | `id` | Display name. |
 | `version` | `string` | `"1.0.0"` | Semver string. |
 | `description` | `string` | `""` | Shown in `/api/plugins`. |
-| `slot` | `enum` | `"dashboard_card"` | `"dashboard_card"` (named section on the Plugins tab), `"tab"` (own top-level tab), `"history_card"` (Historic Analytics tab), or `"costs_card"` (Costs tab). |
+| `slot` | `enum` | `"tab"` | `"tab"` (own top-level tab inserted between Historic Analytics and Solar Forecast), `"history_card"` (Historic Analytics tab), or `"costs_card"` (Electricity Costs tab). |
 | `slots` | `string[]` | `[slot]` | Optional array of any of the above slots (mounts into all listed slots; `mount(el, sdk, slotName)` receives the slot). |
 | `tab_label` | `string` | `name` | Tab button label when `slot == "tab"`. |
 | `entry_js` | `string \| null` | `null` | Relative path inside plugin dir; served at `/plugins/<id>/<entry_js>`. |
@@ -108,8 +108,16 @@ async def get_historic_series(start_epoch: int, end_epoch: int, resolution_s: in
     return [{"id": "total", "label": "My Hardware", "color": "#38BDF8", "points": [{"epoch": start_epoch, "w": 120.0}]}]
 
 async def get_daily_energy(start_date: str | None, end_date: str | None) -> list[dict]:
-    """Optional daily kWh breakdown surfaced on the Costs & Tariffs tab."""
+    """Optional daily kWh breakdown surfaced on the Electricity Costs tab."""
     return [{"date_str": "2026-12-06", "items": [{"id": "total", "label": "My Hardware", "kwh": 1.45}]}]
+
+async def get_daily_costs(ctx, start_date: str | None, end_date: str | None) -> dict:
+    """Optional daily cost interface surfaced on the Total Costs tab."""
+    return {
+        "label": "Gas",
+        "additive_to_total": True,  # False = subset of electricity; True = added to daily total
+        "days": [{"date_str": "2026-12-06", "cost_gbp": 1.85, "kwh": 24.0}],
+    }
 ```
 
 *(If your plugin does not define custom `/config` routes, GivEnergy automatically provides `GET` and `POST /api/plugins/<id>/config` backed by `<plugin_dir>/config.json`.)*
@@ -219,6 +227,7 @@ Additional management & interrogation endpoints:
 - `GET /api/plugins/health` — Runs optional `health(ctx)` hooks.
 - `GET /api/plugins/historic-series?start_epoch=...&end_epoch=...` — Queries `get_historic_series`.
 - `GET /api/plugins/daily-energy` — Queries `get_daily_energy` + active import rate.
+- `GET /api/plugins/daily-costs` — Queries `get_daily_costs` and aggregates `additive_cost_gbp` vs `subset_cost_gbp` by date for **Total Costs**.
 - `POST /api/plugins/<id>/enabled` (`{"enabled": true|false}`) — Toggles `plugin.json` `enabled`.
 - `POST /api/plugins/install` (raw `.zip` body) — Installs a packaged plugin archive into `<plugins_dir>/<id>/`.
 

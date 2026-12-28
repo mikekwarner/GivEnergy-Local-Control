@@ -56,8 +56,8 @@ async def _asgi_get(app: FastAPI, path: str) -> tuple[int, bytes]:
 
 
 class TestPlugins(unittest.TestCase):
-    def test_version_is_3_1_0(self) -> None:
-        self.assertEqual(__version__, "3.1.0")
+    def test_version_is_3_2_1(self) -> None:
+        self.assertEqual(__version__, "3.2.1")
 
     def test_empty_plugins_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

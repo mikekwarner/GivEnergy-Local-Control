@@ -17,7 +17,7 @@ from pathlib import Path
 
 import paramiko
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QIntValidator
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
@@ -111,7 +111,7 @@ QGroupBox:disabled {
 QLabel:disabled {
     color: #475569;
 }
-QLineEdit, QComboBox, QDoubleSpinBox {
+QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {
     background-color: #090D16;
     color: #F8FAFC;
     border: 1px solid #2E3F5E;
@@ -120,12 +120,12 @@ QLineEdit, QComboBox, QDoubleSpinBox {
     min-height: 22px;
     font-size: 13px;
 }
-QLineEdit:disabled, QComboBox:disabled, QDoubleSpinBox:disabled {
+QLineEdit:disabled, QComboBox:disabled, QDoubleSpinBox:disabled, QSpinBox:disabled {
     background-color: #0D1320;
     color: #475569;
     border-color: #1E293B;
 }
-QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus {
+QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QSpinBox:focus {
     border-color: #3B82F6;
 }
 QPushButton {
@@ -246,11 +246,44 @@ async def _probe_tcp(ip: str, port: int, sem: asyncio.Semaphore, timeout: float 
             return False
 
 
+CANDIDATE_ALT_PORTS = (8081, 8082, 8000, 8080, 5000, 8888, 9000)
+
+
+def _suggest_free_port(host: str, candidates: tuple[int, ...] = CANDIDATE_ALT_PORTS, timeout: float = 0.25) -> int:
+    """Return the first candidate TCP port that does not appear to accept connections on host."""
+    for port in candidates:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            if s.connect_ex((host, port)) != 0:
+                return port
+        except OSError:
+            return port
+        finally:
+            s.close()
+    return candidates[0]
+
+
 def _parse_semver(ver: str | None) -> tuple[int, ...]:
     if not ver:
         return (0, 0, 0)
     parts = re.findall(r"\d+", ver)
     return tuple(int(p) for p in parts[:3]) if parts else (0, 0, 0)
+
+
+def _probe_givenergy_stats(ip: str, ports: list[int], timeout: float = 0.6) -> tuple[int | None, dict | None]:
+    """Return (port, stats_json) for the first port on ip serving GivEnergy /api/system/stats."""
+    for port in ports:
+        base = f"http://{ip}" if port == 80 else f"http://{ip}:{port}"
+        try:
+            with urllib.request.urlopen(f"{base}/api/system/stats", timeout=timeout) as resp:
+                if resp.status == 200:
+                    js = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(js, dict) and "hardware_model" in js:
+                        return port, js
+        except Exception:
+            pass
+    return None, None
 
 
 async def _scan_lan_for_pis() -> tuple[str, list[dict]]:
@@ -264,6 +297,10 @@ async def _scan_lan_for_pis() -> tuple[str, list[dict]]:
     ssh_res, http_res = await asyncio.gather(asyncio.gather(*ssh_tasks), asyncio.gather(*http_tasks))
 
     arp_map = _parse_windows_arp()
+    try:
+        saved_cfg = _load_wizard_config()
+    except Exception:
+        saved_cfg = {}
     candidates: list[dict] = []
 
     for ip, has_ssh, has_http in zip(hosts, ssh_res, http_res):
@@ -274,38 +311,56 @@ async def _scan_lan_for_pis() -> tuple[str, list[dict]]:
 
         info_str = ""
         is_givenergy = False
+        givenergy_port: int | None = None
         installed_version = ""
         upgrade_needed = False
-        if has_http:
-            try:
-                with urllib.request.urlopen(f"http://{ip}/api/system/stats", timeout=0.8) as resp:
-                    if resp.status == 200:
-                        js = json.loads(resp.read().decode("utf-8"))
-                        if "hardware_model" in js:
-                            is_givenergy = True
-                            installed_version = str(js.get("app_version") or "").strip()
-                            info_str = f"{js.get('hostname', 'pi')} ({js.get('hardware_model', 'Raspberry Pi')})"
-            except Exception:
-                pass
 
-        if not info_str and is_rpi_mac:
-            info_str = "Raspberry Pi (MAC match)"
-        elif not info_str:
+        # Build prioritized port list: 80 (if open), any saved custom port for this host, then common alt ports
+        ports_to_check: list[int] = []
+        if has_http:
+            ports_to_check.append(80)
+        try:
+            host_creds = _get_saved_host_creds(saved_cfg, ip)
+            saved_port = int(host_creds.get("http_port") or 0)
+            if saved_port and saved_port not in ports_to_check:
+                ports_to_check.append(saved_port)
+        except Exception:
+            pass
+        for alt_p in CANDIDATE_ALT_PORTS:
+            if alt_p not in ports_to_check:
+                ports_to_check.append(alt_p)
+
+        # Fast TCP check on non-80 ports before HTTP request to keep scan snappy
+        open_alt = await asyncio.gather(
+            *[_probe_tcp(ip, p, sem, timeout=0.25) for p in ports_to_check if p != 80]
+        )
+        http_candidates: list[int] = ([80] if has_http else []) + [
+            p for p, is_open in zip([p for p in ports_to_check if p != 80], open_alt) if is_open
+        ]
+        found_port, stats_js = _probe_givenergy_stats(ip, http_candidates)
+        if found_port is not None and stats_js is not None:
+            is_givenergy = True
+            givenergy_port = found_port
+            installed_version = str(stats_js.get("app_version") or "").strip()
+            info_str = f"{stats_js.get('hostname', 'pi')} ({stats_js.get('hardware_model', 'Raspberry Pi')})"
+
+        if not info_str:
             try:
                 hostname = socket.gethostbyaddr(ip)[0]
-                info_str = hostname
+                info_str = f"{hostname} (Raspberry Pi)" if is_rpi_mac else hostname
             except Exception:
-                info_str = "SSH Host"
+                info_str = "Raspberry Pi (MAC match)" if is_rpi_mac else "SSH Host"
 
         if is_givenergy:
+            port_tag = "" if (givenergy_port is None or givenergy_port == 80) else f", :{givenergy_port}"
             if not installed_version:
                 upgrade_needed = True
-                status = f"Installed: < 1.0.0 (Upgrade to v{APP_VERSION} recommended)"
+                status = f"Installed: < 1.0.0{port_tag} (Upgrade to v{APP_VERSION} recommended)"
             elif _parse_semver(installed_version) < _parse_semver(APP_VERSION):
                 upgrade_needed = True
-                status = f"Installed: v{installed_version} (Upgrade to v{APP_VERSION} available)"
+                status = f"Installed: v{installed_version}{port_tag} (Upgrade to v{APP_VERSION} available)"
             else:
-                status = f"Up to date (v{installed_version})"
+                status = f"Up to date (v{installed_version}{port_tag})"
         else:
             status = "Ready for Setup (SSH)" if has_ssh else "Pi Detected (No SSH)"
         candidates.append(
@@ -316,6 +371,7 @@ async def _scan_lan_for_pis() -> tuple[str, list[dict]]:
                 "has_ssh": has_ssh,
                 "has_http": has_http,
                 "is_givenergy": is_givenergy,
+                "givenergy_port": givenergy_port,
                 "installed_version": installed_version,
                 "upgrade_needed": upgrade_needed,
                 "info": info_str,
@@ -357,6 +413,9 @@ class DeployWorker(QThread):
         wipe_existing_data: bool = False,
         tariff_config_dict: dict | None = None,
         solar_forecast_config_dict: dict | None = None,
+        port: int = 80,
+        remote_root: str = "",
+        skip_os_tuning: bool = False,
     ) -> None:
         super().__init__()
         self.host = host
@@ -368,6 +427,9 @@ class DeployWorker(QThread):
         self.wipe_existing_data = wipe_existing_data
         self.tariff_config_dict = tariff_config_dict
         self.solar_forecast_config_dict = solar_forecast_config_dict
+        self.port = int(port) if port else 80
+        self.remote_root = (remote_root or deploy_to_pi.REMOTE_ROOT).strip().rstrip("/") or deploy_to_pi.REMOTE_ROOT
+        self.skip_os_tuning = bool(skip_os_tuning)
 
     def _run_remote(self, ssh: paramiko.SSHClient, cmd: str, sudo: bool = False) -> tuple[int, str, str]:
         return deploy_to_pi.run_remote(ssh, cmd, sudo=sudo, password=self.password)
@@ -387,47 +449,53 @@ class DeployWorker(QThread):
                 # 1. Storage & Filesystem Optimization
                 is_ssd = self.storage_mode == "ssd"
                 flush_interval = 15.0 if is_ssd else 60.0
-                if is_ssd:
-                    self.log_line.emit("\n[1/4] Optimizing filesystem & logging for NVMe / USB SSD...")
-                    journal_conf = "[Journal]\nStorage=persistent\nCompress=yes\nSystemMaxUse=128M\n"
-                    conf_name = "ssdlog.conf"
-                    other_conf = "ramlog.conf"
+                if self.skip_os_tuning:
+                    self.log_line.emit(
+                        f"\n[1/4] Shared-host mode: leaving journald, /etc/fstab, and fstrim.timer untouched "
+                        f"(DB flush interval: {int(flush_interval)}s)."
+                    )
                 else:
-                    self.log_line.emit("\n[1/4] Optimizing filesystem & logging for MicroSD Card (wear-protection)...")
-                    journal_conf = setup_pi.RAMLOG_CONF
-                    conf_name = "ramlog.conf"
-                    other_conf = "ssdlog.conf"
+                    if is_ssd:
+                        self.log_line.emit("\n[1/4] Optimizing filesystem & logging for NVMe / USB SSD...")
+                        journal_conf = "[Journal]\nStorage=persistent\nCompress=yes\nSystemMaxUse=128M\n"
+                        conf_name = "ssdlog.conf"
+                        other_conf = "ramlog.conf"
+                    else:
+                        self.log_line.emit("\n[1/4] Optimizing filesystem & logging for MicroSD Card (wear-protection)...")
+                        journal_conf = setup_pi.RAMLOG_CONF
+                        conf_name = "ramlog.conf"
+                        other_conf = "ssdlog.conf"
 
-                sftp = ssh.open_sftp()
-                try:
-                    with sftp.file(f"/tmp/{conf_name}", "w") as f:
-                        f.write(journal_conf)
-                finally:
-                    sftp.close()
+                    sftp = ssh.open_sftp()
+                    try:
+                        with sftp.file(f"/tmp/{conf_name}", "w") as f:
+                            f.write(journal_conf)
+                    finally:
+                        sftp.close()
 
-                fs_cmds = (
-                    f"mkdir -p /etc/systemd/journald.conf.d && "
-                    f"rm -f /etc/systemd/journald.conf.d/{other_conf} && "
-                    f"mv /tmp/{conf_name} /etc/systemd/journald.conf.d/{conf_name} && "
-                    f"chmod 644 /etc/systemd/journald.conf.d/{conf_name} && "
-                    f"systemctl restart systemd-journald && "
-                    f"mount -o remount,noatime / 2>/dev/null || true; "
-                    f"python3 -c \"from pathlib import Path; p=Path('/etc/fstab'); "
-                    f"lines=p.read_text().splitlines(); "
-                    f"out=[]; "
-                    f"exec('for l in lines:\\n parts=l.split()\\n if len(parts)>=4 and parts[1]==\\\"/\\\" and \\\"noatime\\\" not in parts[3]:\\n  parts[3]+=\\\",noatime\\\"; l=\\\" \\\\t\\\".join(parts)\\n out.append(l)'); "
-                    f"p.write_text('\\\\n'.join(out)+'\\\\n')\""
-                )
-                if is_ssd:
-                    fs_cmds += " && systemctl enable --now fstrim.timer 2>/dev/null || true"
+                    fs_cmds = (
+                        f"mkdir -p /etc/systemd/journald.conf.d && "
+                        f"rm -f /etc/systemd/journald.conf.d/{other_conf} && "
+                        f"mv /tmp/{conf_name} /etc/systemd/journald.conf.d/{conf_name} && "
+                        f"chmod 644 /etc/systemd/journald.conf.d/{conf_name} && "
+                        f"systemctl restart systemd-journald && "
+                        f"mount -o remount,noatime / 2>/dev/null || true; "
+                        f"python3 -c \"from pathlib import Path; p=Path('/etc/fstab'); "
+                        f"lines=p.read_text().splitlines(); "
+                        f"out=[]; "
+                        f"exec('for l in lines:\\n parts=l.split()\\n if len(parts)>=4 and parts[1]==\\\"/\\\" and \\\"noatime\\\" not in parts[3]:\\n  parts[3]+=\\\",noatime\\\"; l=\\\" \\\\t\\\".join(parts)\\n out.append(l)'); "
+                        f"p.write_text('\\\\n'.join(out)+'\\\\n')\""
+                    )
+                    if is_ssd:
+                        fs_cmds += " && systemctl enable --now fstrim.timer 2>/dev/null || true"
 
-                rc, _, err = self._run_remote(ssh, fs_cmds, sudo=True)
-                if rc != 0:
-                    raise RuntimeError(f"Filesystem setup failed: {err}")
-                if is_ssd:
-                    self.log_line.emit("  [OK] SSD mode: persistent 128M journald, fstrim.timer, noatime, 15s DB flushes.")
-                else:
-                    self.log_line.emit("  [OK] MicroSD mode: volatile 32M RAM journald, noatime, 60s DB batching.")
+                    rc, _, err = self._run_remote(ssh, fs_cmds, sudo=True)
+                    if rc != 0:
+                        raise RuntimeError(f"Filesystem setup failed: {err}")
+                    if is_ssd:
+                        self.log_line.emit("  [OK] SSD mode: persistent 128M journald, fstrim.timer, noatime, 15s DB flushes.")
+                    else:
+                        self.log_line.emit("  [OK] MicroSD mode: volatile 32M RAM journald, noatime, 60s DB batching.")
                 self.progress.emit(25)
 
                 # 2. System prerequisites & Python venv
@@ -446,24 +514,24 @@ class DeployWorker(QThread):
 
                 rc, _, err = self._run_remote(
                     ssh,
-                    f"mkdir -p {deploy_to_pi.REMOTE_ROOT}/data && "
-                    f"chown -R {self.user}:{self.user} {deploy_to_pi.REMOTE_ROOT}",
+                    f"mkdir -p {self.remote_root}/data && "
+                    f"chown -R {self.user}:{self.user} {self.remote_root}",
                     sudo=True,
                 )
                 if rc != 0:
                     raise RuntimeError(f"Directory creation failed: {err}")
 
-                rc, _, _ = self._run_remote(ssh, f"test -x {deploy_to_pi.REMOTE_ROOT}/.venv/bin/python")
+                rc, _, _ = self._run_remote(ssh, f"test -x {self.remote_root}/.venv/bin/python")
                 if rc != 0:
-                    self.log_line.emit(f"  Creating virtual environment at {deploy_to_pi.REMOTE_ROOT}/.venv ...")
-                    rc, _, err = self._run_remote(ssh, f"python3 -m venv {deploy_to_pi.REMOTE_ROOT}/.venv")
+                    self.log_line.emit(f"  Creating virtual environment at {self.remote_root}/.venv ...")
+                    rc, _, err = self._run_remote(ssh, f"python3 -m venv {self.remote_root}/.venv")
                     if rc != 0:
                         raise RuntimeError(f"venv creation failed: {err}")
 
                 pkg_str = " ".join(f'"{p}"' for p in setup_pi.PI_PACKAGES)
                 self.log_line.emit(f"  Installing/updating: {', '.join(setup_pi.PI_PACKAGES)} ...")
                 rc, _, err = self._run_remote(
-                    ssh, f"{deploy_to_pi.REMOTE_ROOT}/.venv/bin/python -m pip install -q --upgrade {pkg_str}"
+                    ssh, f"{self.remote_root}/.venv/bin/python -m pip install -q --upgrade {pkg_str}"
                 )
                 if rc != 0:
                     raise RuntimeError(f"pip install failed: {err}")
@@ -486,7 +554,9 @@ class DeployWorker(QThread):
                     state, ts_ip, ts_dns = setup_pi.get_tailscale_info(ssh)
                     if state == "Running" and ts_ip:
                         self.log_line.emit(f"  [OK] Tailscale already connected: {ts_ip} ({ts_dns})")
-                        ok_f, f_url, f_err = setup_pi.enable_tailscale_funnel(ssh, password=self.password)
+                        ok_f, f_url, f_err = setup_pi.enable_tailscale_funnel(
+                            ssh, local_port=self.port, password=self.password
+                        )
                         if ok_f:
                             self.log_line.emit(f"  [OK] Tailscale Funnel enabled: {f_url or 'https://' + ts_dns}")
                         else:
@@ -500,7 +570,9 @@ class DeployWorker(QThread):
                             raise RuntimeError(f"tailscale up failed: {err or out}")
                         _, ts_ip, ts_dns = setup_pi.get_tailscale_info(ssh)
                         self.log_line.emit(f"  [OK] Tailscale connected: {ts_ip} ({ts_dns})")
-                        ok_f, f_url, f_err = setup_pi.enable_tailscale_funnel(ssh, password=self.password)
+                        ok_f, f_url, f_err = setup_pi.enable_tailscale_funnel(
+                            ssh, local_port=self.port, password=self.password
+                        )
                         if ok_f:
                             self.log_line.emit(f"  [OK] Tailscale Funnel enabled: {f_url or 'https://' + ts_dns}")
                         else:
@@ -539,7 +611,9 @@ class DeployWorker(QThread):
                 ssh.close()
 
             # 4. Deploy application & systemd unit
-            self.log_line.emit("\n[4/4] Uploading GivEnergy Web Service & starting systemd service...")
+            self.log_line.emit(
+                f"\n[4/4] Uploading GivEnergy Web Service to {self.remote_root} & starting systemd service on port {self.port}..."
+            )
             rc = deploy_to_pi.main(
                 pi_host=self.host,
                 pi_user=self.user,
@@ -547,6 +621,8 @@ class DeployWorker(QThread):
                 log_cb=self.log_line.emit,
                 flush_interval=flush_interval,
                 wipe_existing_data=self.wipe_existing_data,
+                port=self.port,
+                remote_root=self.remote_root,
             )
             if rc != 0:
                 raise RuntimeError("Application deployment returned non-zero exit code.")
@@ -559,12 +635,12 @@ class DeployWorker(QThread):
                     sftp = ssh_t.open_sftp()
                     if self.tariff_config_dict:
                         self.log_line.emit("  Uploading pre-configured UK energy tariff settings...")
-                        remote_tariff_path = f"{deploy_to_pi.REMOTE_ROOT}/data/tariff_config.json"
+                        remote_tariff_path = f"{self.remote_root}/data/tariff_config.json"
                         with sftp.open(remote_tariff_path, "w") as f:
                             f.write(json.dumps(self.tariff_config_dict, indent=2))
                     if self.solar_forecast_config_dict:
                         self.log_line.emit("  Uploading pre-configured Open-Meteo solar forecast settings...")
-                        remote_sf_path = f"{deploy_to_pi.REMOTE_ROOT}/data/solar_forecast_config.json"
+                        remote_sf_path = f"{self.remote_root}/data/solar_forecast_config.json"
                         with sftp.open(remote_sf_path, "w") as f:
                             f.write(json.dumps(self.solar_forecast_config_dict, indent=2))
                     sftp.close()
@@ -581,7 +657,9 @@ class DeployWorker(QThread):
                     ssh2.connect(self.host, username=self.user, password=self.password, timeout=6.0)
                     _, ts_ip, ts_dns = setup_pi.get_tailscale_info(ssh2)
                     if ts_ip:
-                        ok_f, f_url, f_err = setup_pi.enable_tailscale_funnel(ssh2, password=self.password)
+                        ok_f, f_url, f_err = setup_pi.enable_tailscale_funnel(
+                            ssh2, local_port=self.port, password=self.password
+                        )
                         if ok_f:
                             self.log_line.emit(f"  [OK] Tailscale Funnel enabled: {f_url or 'https://' + ts_dns}")
                     ssh2.close()
@@ -589,7 +667,8 @@ class DeployWorker(QThread):
                     pass
 
             self.progress.emit(100)
-            self.finished_deploy.emit(True, f"http://{self.host}", ts_ip, ts_dns)
+            local_url = f"http://{self.host}" if self.port == 80 else f"http://{self.host}:{self.port}"
+            self.finished_deploy.emit(True, local_url, ts_ip, ts_dns)
         except Exception as exc:
             self.log_line.emit(f"\n[ERROR] {exc}")
             self.finished_deploy.emit(False, "", "", "")
@@ -1154,32 +1233,59 @@ class DiscoverPiPage(QWizardPage):
         is_linux = self._is_linux_mode()
         if item is not None:
             warnings: list[str] = []
+            port_80_busy = bool(item.get("has_http") and not item.get("is_givenergy"))
             if not item.get("has_ssh"):
                 warnings.append("• SSH (port 22) is not open on this device.")
             if not is_linux and not item.get("is_rpi"):
                 warnings.append(
                     f"• This device does not appear to be a Raspberry Pi ({item.get('info', 'SSH Host')}, MAC: {item.get('mac', '—')})."
                 )
-            if item.get("has_http") and not item.get("is_givenergy"):
+            suggested_port = 8081
+            if port_80_busy:
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    suggested_port = _suggest_free_port(ip)
+                finally:
+                    QApplication.restoreOverrideCursor()
                 warnings.append(
-                    "• Port 80 is already in use by another web service on this device, which may conflict with the dashboard."
+                    "• Port 80 is already in use by another web service on this device."
                 )
             if warnings:
+                extra_note = (
+                    f"\n\nContinuing will pre-select HTTP port {suggested_port} (first available port checked) "
+                    "and Shared-host mode on Step 6 (leaving existing web services and OS settings untouched). "
+                    "You can change this on Step 6."
+                    if port_80_busy
+                    else ""
+                )
                 ans = QMessageBox.warning(
                     self,
                     "Target Device Warning",
                     f"Device {ip} raised the following warning(s):\n\n"
                     + "\n".join(warnings)
+                    + extra_note
                     + "\n\nDo you still want to select this device?",
                     QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.No,
+                    QMessageBox.Yes if port_80_busy else QMessageBox.No,
                 )
                 if ans != QMessageBox.Yes:
                     return False
                 if self.wizard() is not None:
                     self.wizard().setProperty("preflight_confirmed_ip", ip)
+                    if port_80_busy:
+                        self.wizard().setProperty("suggested_port_ip", ip)
+                        self.wizard().setProperty("suggested_port", suggested_port)
+                        self.wizard().setProperty("suggested_shared_host", True)
+                    else:
+                        self.wizard().setProperty("suggested_port_ip", "")
             elif self.wizard() is not None:
                 self.wizard().setProperty("preflight_confirmed_ip", "")
+                if item.get("is_givenergy") and item.get("givenergy_port"):
+                    self.wizard().setProperty("suggested_port_ip", ip)
+                    self.wizard().setProperty("suggested_port", int(item["givenergy_port"]))
+                    self.wizard().setProperty("suggested_shared_host", False)
+                else:
+                    self.wizard().setProperty("suggested_port_ip", "")
         return super().validatePage()
 
     def _update_uninstall_button(self) -> None:
@@ -1375,6 +1481,9 @@ def _get_saved_host_creds(saved: dict, host: str) -> dict:
             "pi_pass": saved.get("pi_pass", ""),
             "install_tailscale": saved.get("install_tailscale", True),
             "storage_mode": saved.get("storage_mode", "sd"),
+            "http_port": saved.get("http_port", 80),
+            "remote_root": saved.get("remote_root", deploy_to_pi.REMOTE_ROOT),
+            "skip_os_tuning": saved.get("skip_os_tuning", False),
         }
     return {}
 
@@ -1386,6 +1495,9 @@ def _save_wizard_config(
     install_tailscale: bool,
     storage_mode: str,
     remember: bool,
+    http_port: int = 80,
+    remote_root: str = "",
+    skip_os_tuning: bool = False,
 ) -> None:
     p = _wizard_config_path()
     existing = _load_wizard_config()
@@ -1421,12 +1533,16 @@ def _save_wizard_config(
         return
 
     p.parent.mkdir(parents=True, exist_ok=True)
+    target_root = (remote_root or deploy_to_pi.REMOTE_ROOT).strip().rstrip("/") or deploy_to_pi.REMOTE_ROOT
     if host_key:
         hosts_map[host_key] = {
             "pi_user": user.strip(),
             "pi_pass_dpapi": _dpapi_protect(password),
             "install_tailscale": bool(install_tailscale),
             "storage_mode": storage_mode,
+            "http_port": int(http_port),
+            "remote_root": target_root,
+            "skip_os_tuning": bool(skip_os_tuning),
         }
     existing["hosts"] = hosts_map
     existing.update(
@@ -1436,6 +1552,9 @@ def _save_wizard_config(
             "pi_pass_dpapi": _dpapi_protect(password),
             "install_tailscale": bool(install_tailscale),
             "storage_mode": storage_mode,
+            "http_port": int(http_port),
+            "remote_root": target_root,
+            "skip_os_tuning": bool(skip_os_tuning),
         }
     )
     p.write_text(json.dumps(existing, indent=2), encoding="utf-8")
@@ -1465,7 +1584,7 @@ class CredentialsPage(QWizardPage):
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
 
-        row_h = 32
+        row_h = 34
 
         self.grp_ssh = QGroupBox("Raspberry Pi SSH Connection")
         form = QGridLayout(self.grp_ssh)
@@ -1527,9 +1646,9 @@ class CredentialsPage(QWizardPage):
 
         grp_ts = QGroupBox("Tailscale Remote Access (Recommended for Phone && Off-Site Access)")
         ts_layout = QGridLayout(grp_ts)
-        ts_layout.setVerticalSpacing(12)
+        ts_layout.setVerticalSpacing(8)
         ts_layout.setHorizontalSpacing(12)
-        ts_layout.setContentsMargins(14, 20, 14, 14)
+        ts_layout.setContentsMargins(14, 18, 14, 12)
         ts_layout.setColumnStretch(1, 1)
 
         self.chk_tailscale = QCheckBox("Install && configure Tailscale on this Pi")
@@ -1550,9 +1669,9 @@ class CredentialsPage(QWizardPage):
 
         grp_store = QGroupBox("Storage Media && Filesystem Optimization")
         store_layout = QGridLayout(grp_store)
-        store_layout.setVerticalSpacing(10)
+        store_layout.setVerticalSpacing(8)
         store_layout.setHorizontalSpacing(12)
-        store_layout.setContentsMargins(14, 20, 14, 14)
+        store_layout.setContentsMargins(14, 18, 14, 12)
         store_layout.setColumnStretch(1, 1)
 
         self.cmb_storage = QComboBox()
@@ -1564,18 +1683,49 @@ class CredentialsPage(QWizardPage):
         if saved.get("storage_mode") == "ssd":
             self.cmb_storage.setCurrentIndex(1)
         self.lbl_storage_hint = QLabel(
-            "<b>Why this matters:</b> <b>MicroSD Card</b> keeps logs in RAM (60s DB batch) to reduce card wear; "
-            "<b>NVMe / USB SSD</b> enables disk logs, 15s flush, and <code>fstrim</code>. "
-            "Click <i>Test SSH Connection</i> above to auto-detect."
+            "<b>MicroSD:</b> RAM logs &amp; 60s DB batch. <b>NVMe/SSD:</b> disk logs, 15s flush &amp; <code>fstrim</code>. "
+            "<i>Test SSH Connection</i> auto-detects."
         )
         self.lbl_storage_hint.setStyleSheet("color: #94A3B8; font-size: 11.5px;")
         self.lbl_storage_hint.setWordWrap(True)
         self.chk_wipe_data = QCheckBox("Wipe existing telemetry history && saved hardware configuration on this Pi")
         self.chk_wipe_data.setChecked(False)
+
+        self.inp_port = QLineEdit(str(int(saved.get("http_port", 80) or 80)))
+        self.inp_port.setValidator(QIntValidator(1, 65535, self))
+        self.inp_port.setFixedHeight(row_h)
+        self.inp_port.setFixedWidth(96)
+        self.inp_port.setPlaceholderText("80")
+        self.inp_port.setToolTip(
+            "HTTP port for GivEnergy Local Control (1–65535). Leave at 80 on a dedicated Pi, or use e.g. 8081 when "
+            "running alongside other web apps (Caddy, Nginx, Guacamole, etc.)."
+        )
+
+        self.inp_remote_root = QLineEdit(str(saved.get("remote_root", deploy_to_pi.REMOTE_ROOT) or deploy_to_pi.REMOTE_ROOT))
+        self.inp_remote_root.setFixedHeight(row_h)
+        self.inp_remote_root.setPlaceholderText("/opt/givenergy-web")
+        self.inp_remote_root.setToolTip("Directory where GivEnergy Local Control, its .venv, and data/ will be installed.")
+
+        port_dir_row = QHBoxLayout()
+        port_dir_row.setSpacing(12)
+        port_dir_row.setContentsMargins(0, 0, 0, 0)
+        port_dir_row.addWidget(self.inp_port)
+        port_dir_row.addSpacing(8)
+        port_dir_row.addWidget(QLabel("Install Directory:"))
+        port_dir_row.addWidget(self.inp_remote_root, 1)
+
+        self.chk_skip_os_tuning = QCheckBox(
+            "Shared-host mode: leave OS settings untouched (skip journald, /etc/fstab, and fstrim.timer changes)"
+        )
+        self.chk_skip_os_tuning.setChecked(bool(saved.get("skip_os_tuning", False)))
+
         store_layout.addWidget(QLabel("Boot Storage Type:"), 0, 0)
         store_layout.addWidget(self.cmb_storage, 0, 1)
         store_layout.addWidget(self.lbl_storage_hint, 1, 0, 1, 2)
-        store_layout.addWidget(self.chk_wipe_data, 2, 0, 1, 2)
+        store_layout.addWidget(QLabel("HTTP Port:"), 2, 0)
+        store_layout.addLayout(port_dir_row, 2, 1)
+        store_layout.addWidget(self.chk_skip_os_tuning, 3, 0, 1, 2)
+        store_layout.addWidget(self.chk_wipe_data, 4, 0, 1, 2)
         layout.addWidget(grp_store)
 
         self.registerField("pi_host", self.inp_host)
@@ -1591,8 +1741,19 @@ class CredentialsPage(QWizardPage):
     def isComplete(self) -> bool:
         return bool(self.inp_host.text().strip() and self.inp_user.text().strip() and self.inp_pass.text())
 
+    def selected_port(self) -> int:
+        raw = self.inp_port.text().strip()
+        try:
+            p = int(raw)
+            if 1 <= p <= 65535:
+                return p
+        except ValueError:
+            pass
+        return 80
+
     def _run_target_preflight(self, host: str, user: str, pw: str) -> bool:
-        """Verify target OS, systemd, apt-get, Python 3.10+, and port 80 availability before deploying."""
+        """Verify target OS, systemd, apt-get, Python 3.10+, and selected HTTP port availability before deploying."""
+        target_port = self.selected_port()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         ssh = paramiko.SSHClient()
         ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
@@ -1605,7 +1766,8 @@ class CredentialsPage(QWizardPage):
                 "echo PY=$(python3 -c 'import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}\")' 2>/dev/null || echo none); "
                 "echo MODEL=$(cat /proc/device-tree/model 2>/dev/null | tr -d '\\0' || true); "
                 "echo GIV=$(systemctl is-active givenergy-web.service 2>/dev/null || echo inactive); "
-                "echo P80=$( (ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -E '(:|\\.)80[[:space:]]' | head -n 1 || true )"
+                f"echo PPORT=$( (ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -E '(:|\\.){target_port}[[:space:]]' | head -n 1 || true ); "
+                "echo FREEPORT=$(python3 -c 'import subprocess,re; out=subprocess.getoutput(\"ss -tln 2>/dev/null || netstat -tln 2>/dev/null\"); used=set(int(m) for m in re.findall(r\"[:.](\\d+)\\s\", out)); cands=[8081,8082,8000,8080,5000,8888,9000]; print(next((p for p in cands if p not in used), 8081))' 2>/dev/null || echo 8081)"
             )
             _, stdout, _ = ssh.exec_command(cmd, timeout=8.0)
             raw = stdout.read().decode("utf-8", errors="replace")
@@ -1661,10 +1823,24 @@ class CredentialsPage(QWizardPage):
             label = model or "generic Linux host"
             warnings.append(f"• Hardware does not appear to be a Raspberry Pi ({label}).")
 
-        if info.get("P80") and info.get("GIV") != "active":
-            warnings.append(
-                "• Port 80 is already in use by another service on this device, which may prevent the web dashboard from starting."
+        if info.get("PPORT") and info.get("GIV") != "active":
+            free_port = int(info.get("FREEPORT") or 8081)
+            ans = QMessageBox.warning(
+                self,
+                "Port Already In Use",
+                f"Port {target_port} is already in use by another service on {host}.\n\n"
+                f"Switch to available port {free_port} (detected free on the host) and enable Shared-host mode?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
             )
+            if ans == QMessageBox.Yes:
+                self.inp_port.setText(str(free_port))
+                self.chk_skip_os_tuning.setChecked(True)
+                target_port = free_port
+            else:
+                warnings.append(
+                    f"• Port {target_port} is already in use by another service on this device."
+                )
 
         already_confirmed = (
             self.wizard() is not None
@@ -1688,6 +1864,14 @@ class CredentialsPage(QWizardPage):
         host = self.inp_host.text().strip()
         user = self.inp_user.text().strip()
         pw = self.inp_pass.text()
+        raw_port = self.inp_port.text().strip()
+        try:
+            port_val = int(raw_port)
+        except ValueError:
+            port_val = 0
+        if not (1 <= port_val <= 65535):
+            QMessageBox.warning(self, "Invalid HTTP Port", "Please enter a valid HTTP port between 1 and 65535.")
+            return False
         if not self._run_target_preflight(host, user, pw):
             return False
         _save_wizard_config(
@@ -1697,6 +1881,9 @@ class CredentialsPage(QWizardPage):
             install_tailscale=self.chk_tailscale.isChecked(),
             storage_mode=self.cmb_storage.currentData() or "sd",
             remember=self.chk_remember.isChecked(),
+            http_port=port_val,
+            remote_root=self.inp_remote_root.text().strip() or deploy_to_pi.REMOTE_ROOT,
+            skip_os_tuning=self.chk_skip_os_tuning.isChecked(),
         )
         return super().validatePage()
 
@@ -1714,6 +1901,15 @@ class CredentialsPage(QWizardPage):
                 self.cmb_storage.setCurrentIndex(idx)
         elif default_storage_idx is not None:
             self.cmb_storage.setCurrentIndex(default_storage_idx)
+        if "http_port" in creds:
+            try:
+                self.inp_port.setText(str(int(creds["http_port"])))
+            except (TypeError, ValueError):
+                pass
+        if "remote_root" in creds and str(creds["remote_root"]).strip():
+            self.inp_remote_root.setText(str(creds["remote_root"]).strip())
+        if "skip_os_tuning" in creds:
+            self.chk_skip_os_tuning.setChecked(bool(creds["skip_os_tuning"]))
 
     def initializePage(self) -> None:
         is_linux = bool(self.wizard() is not None and self.wizard().property("target_os") == "linux")
@@ -1739,6 +1935,14 @@ class CredentialsPage(QWizardPage):
         if detected and str(detected).strip():
             self.inp_host.setText(str(detected).strip())
         self._apply_saved_creds_for_host(self.inp_host.text(), default_storage_idx=1 if is_linux else 0)
+        if self.wizard() is not None:
+            s_ip = str(self.wizard().property("suggested_port_ip") or "").strip()
+            if s_ip and s_ip == self.inp_host.text().strip():
+                s_port = self.wizard().property("suggested_port")
+                if s_port and self.selected_port() == 80:
+                    self.inp_port.setText(str(int(s_port)))
+                if self.wizard().property("suggested_shared_host"):
+                    self.chk_skip_os_tuning.setChecked(True)
         self.completeChanged.emit()
         self.updateGeometry()
         if self.layout() is not None:
@@ -2466,7 +2670,7 @@ class SolarForecastSetupPage(QWizardPage):
         hl.addWidget(lbl_help)
         cl.addWidget(grp_help)
 
-        row_h = 32
+        row_h = 34
 
         # Location & Primary Array
         grp_loc = QGroupBox("Location && Primary Solar Array")
@@ -2864,6 +3068,14 @@ class DeployProgressPage(QWizardPage):
 
         cred_page = self.wizard().page(PAGE_CREDS)
         storage_mode = cred_page.cmb_storage.currentData() if hasattr(cred_page, "cmb_storage") else "sd"
+        http_port = cred_page.selected_port() if hasattr(cred_page, "selected_port") else 80
+        remote_root = (
+            cred_page.inp_remote_root.text().strip()
+            if hasattr(cred_page, "inp_remote_root")
+            else deploy_to_pi.REMOTE_ROOT
+        )
+        skip_os_tuning = bool(cred_page.chk_skip_os_tuning.isChecked()) if hasattr(cred_page, "chk_skip_os_tuning") else False
+        self.wizard().deployed_port = http_port
         self._worker = DeployWorker(
             host=str(self.field("pi_host")).strip(),
             user=str(self.field("pi_user")).strip(),
@@ -2874,6 +3086,9 @@ class DeployProgressPage(QWizardPage):
             wipe_existing_data=bool(self.field("wipe_data")),
             tariff_config_dict=tariff_cfg,
             solar_forecast_config_dict=solar_cfg,
+            port=http_port,
+            remote_root=remote_root,
+            skip_os_tuning=skip_os_tuning,
         )
         self._worker.log_line.connect(self.log_box.append)
         self._worker.progress.connect(self.pbar.setValue)
@@ -2938,13 +3153,17 @@ class FinishPage(QWizardPage):
         ts_dns = getattr(w, "deployed_ts_dns", "")
         ts_auth = getattr(w, "deployed_ts_auth_url", "")
 
+        deployed_port = int(getattr(w, "deployed_port", 80) or 80)
+        port_suffix = "" if deployed_port == 80 else f":{deployed_port}"
         lines = [
             f"<b>Local LAN Dashboard:</b> <a style='color:#60A5FA;' href='{local_url}'>{local_url}</a>",
         ]
         if ts_ip:
-            lines.append(f"<b>Tailscale IP (Remote):</b> <a style='color:#34D399;' href='http://{ts_ip}'>http://{ts_ip}</a>")
+            ts_ip_url = f"http://{ts_ip}{port_suffix}"
+            lines.append(f"<b>Tailscale IP (Remote):</b> <a style='color:#34D399;' href='{ts_ip_url}'>{ts_ip_url}</a>")
         if ts_dns:
-            lines.append(f"<b>Tailscale MagicDNS:</b> <a style='color:#34D399;' href='http://{ts_dns}'>http://{ts_dns}</a>")
+            ts_dns_url = f"http://{ts_dns}{port_suffix}"
+            lines.append(f"<b>Tailscale MagicDNS:</b> <a style='color:#34D399;' href='{ts_dns_url}'>{ts_dns_url}</a>")
             lines.append(
                 f"<b>Tailscale Funnel (Public HTTPS + Bearer Auth):</b> "
                 f"<a style='color:#38BDF8;' href='https://{ts_dns}'>https://{ts_dns}</a>"

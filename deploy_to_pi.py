@@ -43,11 +43,10 @@ Wants=network-online.target
 Type=simple
 User={user}
 Group={user}
-WorkingDirectory=/opt/givenergy-web
-Environment="GIVENERGY_DB_PATH=/opt/givenergy-web/data/givenergy_history.db"
+WorkingDirectory={remote_root}
+Environment="GIVENERGY_DB_PATH={remote_root}/data/givenergy_history.db"
 Environment="GIVENERGY_DB_FLUSH_INTERVAL={flush_interval}"
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-ExecStart=/opt/givenergy-web/.venv/bin/uvicorn givenergy_web.server:app --host 0.0.0.0 --port 80 --no-access-log
+{ambient_caps}ExecStart={remote_root}/.venv/bin/uvicorn givenergy_web.server:app --host 0.0.0.0 --port {port} --no-access-log
 Restart=always
 RestartSec=5
 TimeoutStopSec=15
@@ -93,13 +92,18 @@ def main(
     log_cb=None,
     flush_interval: float = 60.0,
     wipe_existing_data: bool = False,
+    port: int = 80,
+    remote_root: str | None = None,
 ) -> int:
     host = pi_host or PI_HOST or input("Raspberry Pi IP / Hostname: ").strip()
     user = pi_user or PI_USER or input("Raspberry Pi SSH Username: ").strip()
     pw = (pi_pass if pi_pass is not None else PI_PASS) or getpass.getpass(f"SSH Password for {user}@{host}: ")
     log = log_cb or print
+    target_port = int(port)
+    target_root = (remote_root or REMOTE_ROOT).rstrip("/") or REMOTE_ROOT
+    ambient_caps = "AmbientCapabilities=CAP_NET_BIND_SERVICE\n" if target_port < 1024 else ""
 
-    log(f"=== Deploying GivEnergy Web Service to Raspberry Pi ({user}@{host}) ===")
+    log(f"=== Deploying GivEnergy Web Service to Raspberry Pi ({user}@{host}, port={target_port}, dir={target_root}) ===")
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     ssh.connect(host, username=user, password=pw, timeout=10.0)
@@ -111,20 +115,20 @@ def main(
             run_remote(ssh, "systemctl stop givenergy-web.service || true", sudo=True, password=pw)
             run_remote(
                 ssh,
-                f"rm -f {REMOTE_ROOT}/data/givenergy_history.db* {REMOTE_ROOT}/data/property_config.json",
+                f"rm -f {target_root}/data/givenergy_history.db* {target_root}/data/property_config.json",
                 sudo=True,
                 password=pw,
             )
             log("  [Wiped] Existing telemetry database and saved property/hardware config removed.")
 
-        run_remote(ssh, f"mkdir -p {REMOTE_ROOT}/data && chown -R {user}:{user} {REMOTE_ROOT}", sudo=True, password=pw)
+        run_remote(ssh, f"mkdir -p {target_root}/data && chown -R {user}:{user} {target_root}", sudo=True, password=pw)
 
         # 2. Upload application files via SFTP
         sftp = ssh.open_sftp()
         try:
             for local_rel, remote_rel in FILES_TO_DEPLOY:
                 local_path = LOCAL_ROOT / local_rel
-                remote_path = posixpath.join(REMOTE_ROOT, remote_rel)
+                remote_path = posixpath.join(target_root, remote_rel)
                 remote_dir = posixpath.dirname(remote_path)
                 sftp_mkdir_p(sftp, remote_dir)
                 sftp.put(str(local_path), remote_path)
@@ -133,7 +137,15 @@ def main(
             # Upload systemd unit file to /tmp and move into /etc/systemd/system
             tmp_unit = "/tmp/givenergy-web.service"
             with sftp.file(tmp_unit, "w") as f:
-                f.write(SYSTEMD_UNIT_TEMPLATE.format(user=user, flush_interval=flush_interval))
+                f.write(
+                    SYSTEMD_UNIT_TEMPLATE.format(
+                        user=user,
+                        remote_root=target_root,
+                        flush_interval=flush_interval,
+                        ambient_caps=ambient_caps,
+                        port=target_port,
+                    )
+                )
 
             # Upload least-privilege sudoers rule for web UI Pi maintenance actions
             tmp_sudo = "/tmp/givenergy-web-ops"
@@ -151,7 +163,7 @@ def main(
             sftp.close()
 
         # 3. Install & enable systemd service + sudoers rule
-        log("\n=== Configuring & Starting givenergy-web.service on port 80 ===")
+        log(f"\n=== Configuring & Starting givenergy-web.service on port {target_port} ===")
         rc, out, err = run_remote(
             ssh,
             "chown root:root /tmp/givenergy-web-ops && "
@@ -177,9 +189,10 @@ def main(
         rc, out, err = run_remote(ssh, "systemctl is-active givenergy-web.service")
         log(f"Service status: {out}")
 
+        api_base = "http://127.0.0.1" if target_port == 80 else f"http://127.0.0.1:{target_port}"
         rc, out, err = run_remote(
             ssh,
-            "curl -s http://127.0.0.1/api/snapshot | head -c 400",
+            f"curl -s {api_base}/api/snapshot | head -c 400",
         )
         log(f"Live API verification preview:\n{out}...\n")
         log("=== Deployment Complete! Click Next to view your links and open the site. ===")

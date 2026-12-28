@@ -56,6 +56,7 @@ def backup_from_pi(
     password: str,
     dest_zip: Path,
     *,
+    port: int = 80,
     log_cb: LogFn = _default_log,
 ) -> Path:
     """Download a full backup .zip from the Pi (HTTP API first, SFTP fallback)."""
@@ -63,7 +64,8 @@ def backup_from_pi(
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
 
     # 1. Prefer live HTTP export so RAM-buffered telemetry is flushed into SQLite
-    export_url = f"http://{host}/api/backup/export?include_config=true&include_history=true"
+    base_url = f"http://{host}" if int(port) == 80 else f"http://{host}:{int(port)}"
+    export_url = f"{base_url}/api/backup/export?include_config=true&include_history=true"
     try:
         log_cb(f"Requesting live backup from {export_url} ...")
         req = urllib.request.Request(export_url, headers={"User-Agent": "GivEnergy-Uninstaller/1.0"})
